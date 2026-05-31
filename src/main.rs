@@ -289,7 +289,7 @@ struct BytesRead(u16);
 // Varints are big-endian: bits taken from the earlier byte of the varint are more significant
 // than bits taken from the later bytes.
 #[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
-struct Varint(u64);
+struct Varint(i64);
 
 impl Varint {
     pub fn parse(page_bytes: &[u8], offset: PageOffset) -> (Varint, BytesRead) {
@@ -318,7 +318,7 @@ impl Varint {
                 break;
             }
         }
-        (Varint(acc as u64), BytesRead(last_c as u16 + 1))
+        (Varint(acc as i64), BytesRead(last_c as u16 + 1))
     }
 }
 #[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
@@ -334,7 +334,7 @@ enum CellType {
 }
 
 impl CellType {
-    fn parse(n: u64) -> Self {
+    fn parse(n: i64) -> Self {
         match n {
             0 => CellType::Null,
             1 => CellType::Int(1),
@@ -505,7 +505,7 @@ mod test {
 
     #[test]
     fn test_2bytes_varint() {
-        let target: u64 = 0b1110010_1101001;
+        let target: i64 = 0b1110010_1101001;
         let bytes = [0b11110010, 0b01101001];
         let (result, bytes_read) = Varint::parse(&bytes, PageOffset(0));
         println!("result: {:64b}", result.0);
@@ -516,7 +516,7 @@ mod test {
 
     #[test]
     fn test_0xffff_varint() {
-        let target: u64 = 0b1111111111111111;
+        let target: i64 = 0b1111111111111111;
         let bytes = [0b10000011, 0b11111111, 0b01111111];
         let (result, bytes_read) = Varint::parse(&bytes, PageOffset(0));
         println!("result: {:64b}", result.0);
@@ -533,7 +533,7 @@ mod test {
      */
     #[test]
     fn test_0xff_varint() {
-        let target: u64 = 0b11111111;
+        let target: i64 = 0b11111111;
         let bytes = [0b10000001, 0b01111111];
         let (result, bytes_read) = Varint::parse(&bytes, PageOffset(0));
         println!("result: {:64b}", result.0);
@@ -544,8 +544,19 @@ mod test {
 
     #[test]
     fn test_max_u64_varint() {
-        let target: u64 = 0xffffffffffffffff;
-        let bytes = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        let target: i64 = 0x7fffffffffffffff;
+        let bytes = [0b10111111, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        let (result, bytes) = Varint::parse(&bytes, PageOffset(0));
+        println!("result: {:64b}", result.0);
+        println!("target: {:64b}", target);
+        assert_eq!(target, result.0);
+        assert_eq!(9, bytes.0)
+    }
+
+    #[test]
+    fn test_min_u64_varint() {
+        let target: i64 = -9_223_372_036_854_775_808i64;
+        let bytes = [0b11000000, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80];
         let (result, bytes) = Varint::parse(&bytes, PageOffset(0));
         println!("result: {:64b}", result.0);
         println!("target: {:64b}", target);
@@ -555,7 +566,7 @@ mod test {
 
     #[test]
     fn test_max_8byte_representable() {
-        let target: u64 = 0xff_ff_ff_ff_ff_ff_ff;
+        let target: i64 = 0xff_ff_ff_ff_ff_ff_ff;
         let bytes = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f];
         let (result, bytes) = Varint::parse(&bytes, PageOffset(0));
         println!("result: {:64b}", result.0);
@@ -566,10 +577,10 @@ mod test {
 
     #[test]
     fn test_9bytes_varint() {
-        let target: u64 =
-            0b1000011_1101101_1100011_1001110_1111100_1100111_0010100_0111001_01101001;
+        let target: i64 =
+            0b0100011_1101101_1100011_1001110_1111100_1100111_0010100_0111001_01101001;
         let bytes = [
-            0b11000011u8,
+            0b10100011u8,
             0b11101101,
             0b11100011,
             0b11001110,
@@ -588,10 +599,10 @@ mod test {
 
     #[test]
     fn test_9bytes_varint_last_8_bits_start_with_1() {
-        let target: u64 =
-            0b1000011_1101101_1100011_1001110_1111100_1100111_0010100_0111001_11101001;
+        let target: i64 =
+            0b0100011_1101101_1100011_1001110_1111100_1100111_0010100_0111001_11101001;
         let bytes = [
-            0b11000011u8,
+            0b10100011u8,
             0b11101101,
             0b11100011,
             0b11001110,
@@ -610,7 +621,7 @@ mod test {
 
     #[test]
     fn test_8bytes_varint() {
-        let target: u64 = 0b1011010_1011010_1111000_1010011_1001110_0101000_1110010_1101001;
+        let target: i64 = 0b1011010_1011010_1111000_1010011_1001110_0101000_1110010_1101001;
         let bytes = [
             0b11011010, 0b11011010, 0b11111000, 0b11010011, 0b11001110, 0b10101000, 0b11110010,
             0b01101001,
@@ -624,7 +635,7 @@ mod test {
 
     #[test]
     fn test_7bytes_varint() {
-        let target: u64 = 0b1011010_1111000_1010011_1001110_0101000_1110010_1101001;
+        let target: i64 = 0b1011010_1111000_1010011_1001110_0101000_1110010_1101001;
         let bytes = [
             0b11011010, 0b11111000, 0b11010011, 0b11001110, 0b10101000, 0b11110010, 0b01101001,
         ];
@@ -637,7 +648,7 @@ mod test {
 
     #[test]
     fn test_6bytes_varint() {
-        let target: u64 = 0b1111000_1010011_1001110_0101000_1110010_1101001;
+        let target: i64 = 0b1111000_1010011_1001110_0101000_1110010_1101001;
         let bytes = [
             0b11111000, 0b11010011, 0b11001110, 0b10101000, 0b11110010, 0b01101001,
         ];
@@ -650,7 +661,7 @@ mod test {
 
     #[test]
     fn test_5bytes_varint() {
-        let target: u64 = 0b1010011_1001110_0101000_1110010_1101001;
+        let target: i64 = 0b1010011_1001110_0101000_1110010_1101001;
         let bytes = [0b11010011, 0b11001110, 0b10101000, 0b11110010, 0b01101001];
         let (result, bytes_read) = Varint::parse(&bytes, PageOffset(0));
         println!("result: {:64b}", result.0);
@@ -661,7 +672,7 @@ mod test {
 
     #[test]
     fn test_4bytes_varint() {
-        let target: u64 = 0b1001110_0101000_1110010_1101001;
+        let target: i64 = 0b1001110_0101000_1110010_1101001;
         let bytes = [0b11001110, 0b10101000, 0b11110010, 0b01101001];
         let (result, bytes_read) = Varint::parse(&bytes, PageOffset(0));
         println!("result: {:64b}", result.0);
@@ -672,7 +683,7 @@ mod test {
 
     #[test]
     fn test_3bytes_varint() {
-        let target: u64 = 0b0101000_1110010_1101001;
+        let target: i64 = 0b0101000_1110010_1101001;
         let bytes = [0b10101000, 0b11110010, 0b01101001];
         let (result, bytes_read) = Varint::parse(&bytes, PageOffset(0));
         println!("result: {:64b}", result.0);
@@ -683,7 +694,7 @@ mod test {
 
     #[test]
     fn test_1byte_varint() {
-        let target: u64 = 0b01101001;
+        let target: i64 = 0b01101001;
         let bytes = [0b01101001];
         let (result, bytes_read) = Varint::parse(&bytes, PageOffset(0));
         println!("result: {:64b}", result.0);
