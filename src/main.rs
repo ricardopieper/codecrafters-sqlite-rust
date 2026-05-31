@@ -1,6 +1,8 @@
 use anyhow::{Result, bail};
 use std::fs::File;
 use std::io::prelude::*;
+use std::num::NonZeroU64;
+use std::ops::{Add, Index};
 
 #[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
 enum PageType {
@@ -19,6 +21,148 @@ impl PageType {
             0x0D => PageType::LeafTableBTree,
             _ => panic!("Invalid page type raw: {raw}"),
         }
+    }
+}
+
+struct Page {
+    header: PageHeader,
+    db_header: DbHeader,
+    bytes: [u8; 4096],
+}
+
+impl Page {
+    fn new(header: PageHeader, db_header: DbHeader, bytes: [u8; 4096]) -> Self {
+        Page {
+            header,
+            db_header,
+            bytes,
+        }
+    }
+
+    fn read_varint(&self, at: PageOffset) -> (Varint, BytesRead) {
+        Varint::parse(&self.bytes, at)
+    }
+
+    fn parse_page(&self) -> ParsedPage {
+        fn read_cell_pointers(
+            start_of_cell_ptr_arr: &[u8],
+            num_cells: NumberOfCells,
+        ) -> Vec<PageOffset> {
+            let mut cell_ptrs = vec![];
+            for i in 0..num_cells.0 {
+                let offset = (i * 2) as usize;
+                cell_ptrs.push(PageOffset(u16::from_be_bytes([
+                    start_of_cell_ptr_arr[0 + offset],
+                    start_of_cell_ptr_arr[1 + offset],
+                ])));
+            }
+            cell_ptrs
+        }
+        let ptrs = read_cell_pointers(
+            &self[self.header.cell_pointer_array_ptr..],
+            self.header.number_of_cells,
+        );
+        let mut cells = vec![];
+        for offset in ptrs.iter() {
+            let (payload_size, read_bytes) = self.read_varint(*offset);
+            let rowid_offset = offset + read_bytes;
+            let (_rowid, read_bytes_after_rowid) = self.read_varint(rowid_offset);
+            let usable_page_size =
+                self.db_header.page_size - self.db_header.reserved_space_in_pages as u16;
+
+            let mut bytes_not_overflown = payload_size.0 as u16;
+            //this is the entire magic described in the docs - idk what this means yet.
+            let x = usable_page_size - 35;
+            if payload_size.0 as u16 > x {
+                let m = ((usable_page_size - 12) * 32 / 255) - 23;
+                let k = m + ((payload_size.0 as u16 - m) % (usable_page_size - 4));
+                bytes_not_overflown = if k <= x || k <= m { k } else { m }
+            }
+            if bytes_not_overflown != payload_size.0 as u16 {
+                panic!("Page cell overflows - unsupported");
+            }
+            let payload_begin = rowid_offset + read_bytes_after_rowid;
+            let (header_size_in_bytes, header_size_bytes_read) = self.read_varint(payload_begin);
+            let mut current_record_column_type = payload_begin + header_size_bytes_read;
+
+            let mut cell_types = vec![];
+            loop {
+                //would read past the header
+                if current_record_column_type.0
+                    >= (payload_begin.0 + header_size_in_bytes.0 as u16) as u16
+                {
+                    break;
+                }
+                let (cell_type, read) = self.read_varint(current_record_column_type);
+                current_record_column_type = current_record_column_type + read;
+
+                let parsed = CellType::parse(cell_type.0);
+                cell_types.push(parsed);
+            }
+            let mut current_cell_content_offset = current_record_column_type;
+
+            let mut cell_values = vec![];
+            for ty in cell_types {
+                let read_size = ty.size();
+
+                cell_values.push(CellValuePointer {
+                    cell_type: ty,
+                    positioned_at: current_cell_content_offset,
+                });
+                current_cell_content_offset =
+                    PageOffset(current_cell_content_offset.0 + read_size as u16);
+            }
+            cells.push(Cell {
+                offset: *offset,
+                amount_stored_inline: payload_size.0 as u16,
+                overflows: false,
+                values: cell_values,
+            });
+        }
+        ParsedPage {
+            db_header: self.db_header,
+            header: self.header,
+            cells,
+        }
+    }
+}
+
+struct CellValuePointer {
+    cell_type: CellType,
+    positioned_at: PageOffset,
+}
+
+impl CellValuePointer {
+    fn read(&self, page: &Page) -> (CellValue, BytesRead) {
+        self.cell_type.parse_value(page, self.positioned_at)
+    }
+}
+
+struct Cell {
+    offset: PageOffset,
+    overflows: bool,
+    amount_stored_inline: u16,
+    values: Vec<CellValuePointer>,
+}
+
+struct ParsedPage {
+    header: PageHeader,
+    db_header: DbHeader,
+    cells: Vec<Cell>,
+}
+
+impl Index<PageOffset> for Page {
+    type Output = u8;
+
+    fn index(&self, index: PageOffset) -> &Self::Output {
+        &self.bytes[index.0 as usize]
+    }
+}
+
+impl Index<std::ops::RangeFrom<PageOffset>> for Page {
+    type Output = [u8];
+    fn index(&self, range: std::ops::RangeFrom<PageOffset>) -> &Self::Output {
+        &self.bytes[range.start.0 as usize..]
     }
 }
 
@@ -51,10 +195,12 @@ struct PageHeader {
     cell_content_start: StartOfCellContentArea,
     fragmented_free_bytes: FragmentedFreeBytes,
     rightmost_ptr: Option<Pointer>,
+    cell_pointer_array_ptr: PageOffset,
 }
 
 impl PageHeader {
-    pub fn new(page: &[u8]) -> PageHeader {
+    //Returns an offset to the start of the cell pointer array
+    pub fn new(page: &[u8], contains_db_header: bool) -> PageHeader {
         let page_type = PageType::new(page[0]);
         PageHeader {
             page_type: page_type,
@@ -70,8 +216,225 @@ impl PageHeader {
                 }
                 _ => None,
             },
+            cell_pointer_array_ptr: PageOffset(
+                (match page_type {
+                    //in these cases there is some extra data there, consult docs
+                    PageType::InteriorTableBTree | PageType::InteriorIndexBTree => 12,
+                    _ => 8,
+                }) + (if contains_db_header { 100 } else { 0 }), //skip the db header
+            ),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
+struct PageOffset(u16);
+
+impl Add<BytesRead> for PageOffset {
+    type Output = PageOffset;
+
+    fn add(self, rhs: BytesRead) -> Self::Output {
+        PageOffset(self.0 + rhs.0)
+    }
+}
+
+impl Add<&BytesRead> for PageOffset {
+    type Output = PageOffset;
+
+    fn add(self, rhs: &BytesRead) -> Self::Output {
+        PageOffset(self.0 + rhs.0)
+    }
+}
+
+impl Add<&BytesRead> for &PageOffset {
+    type Output = PageOffset;
+
+    fn add(self, rhs: &BytesRead) -> Self::Output {
+        PageOffset(self.0 + rhs.0)
+    }
+}
+
+impl Add<BytesRead> for &PageOffset {
+    type Output = PageOffset;
+
+    fn add(self, rhs: BytesRead) -> Self::Output {
+        PageOffset(self.0 + rhs.0)
+    }
+}
+
+impl Add<u64> for &PageOffset {
+    type Output = PageOffset;
+
+    fn add(self, rhs: u64) -> Self::Output {
+        PageOffset(self.0 + rhs as u16)
+    }
+}
+
+impl Add<&u64> for &PageOffset {
+    type Output = PageOffset;
+
+    fn add(self, rhs: &u64) -> Self::Output {
+        PageOffset(self.0 + *rhs as u16)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
+struct BytesRead(u16);
+
+// varint is between 1 and 9 bytes in length.
+// The varint consists of either zero or more bytes which have the high-order bit set
+// followed by a single byte with the high-order bit clear, or nine bytes, whichever is shorter.
+// The lower seven bits of each of the first eight bytes and all 8 bits of the ninth byte are
+// used to reconstruct the 64-bit twos-complement integer.
+// Varints are big-endian: bits taken from the earlier byte of the varint are more significant
+// than bits taken from the later bytes.
+#[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
+struct Varint(u64);
+
+impl Varint {
+    pub fn parse(page_bytes: &[u8], offset: PageOffset) -> (Varint, BytesRead) {
+        let highest_bit_mask = 0b10000000u8;
+        let mut acc = 0u64;
+        let mut last_c = 0;
+        for (c, byte) in (page_bytes[offset.0 as usize..]).iter().enumerate() {
+            if c >= 9 {
+                //9th byte accepted, 10th+ byte ignored
+                break;
+            };
+            last_c = c;
+
+            //false if not 9th byte
+            let is_9th_byte = (c == 8) as u8;
+
+            acc <<= 7 + is_9th_byte;
+            //if is 9th byte, we dont clean the first bit (mask = 0b11111111)
+            //if is not 9th byte, we clean the first bit  (mask = 0b01111111)
+            let last_bit_mask = 0xff >> (is_9th_byte ^ 1);
+            acc |= *byte as u64 & last_bit_mask as u64;
+
+            if *byte & highest_bit_mask == 0 {
+                //on the 9th byte this is not a continuation bit anymore, but from 1st to 8th it is.
+                //turns out this just works.
+                break;
+            }
+        }
+        (Varint(acc as u64), BytesRead(last_c as u16 + 1))
+    }
+}
+#[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
+enum CellType {
+    Null,
+    Int(u8),
+    Float64,
+    BooleanFalse,
+    BooleanTrue,
+    Reserved,
+    Blob(usize),
+    String(usize),
+}
+
+impl CellType {
+    fn parse(n: u64) -> Self {
+        match n {
+            0 => CellType::Null,
+            1 => CellType::Int(1),
+            2 => CellType::Int(2),
+            3 => CellType::Int(3),
+            4 => CellType::Int(4),
+            5 => CellType::Int(6),
+            6 => CellType::Int(8),
+            7 => CellType::Float64,
+            8 => CellType::BooleanFalse,
+            9 => CellType::BooleanTrue,
+            10 | 11 => CellType::Reserved,
+            n if n % 2 == 0 => CellType::Blob((n as usize - 12) / 2 as usize),
+            n if n % 2 != 0 => CellType::String((n as usize - 13) / 2 as usize),
+            _ => unreachable!(),
+        }
+    }
+
+    fn size(&self) -> usize {
+        match self {
+            CellType::Null => 0,
+            CellType::Int(bytes) => *bytes as usize,
+            CellType::Float64 => 8,
+            CellType::BooleanFalse => 0,
+            CellType::BooleanTrue => 0,
+            CellType::Reserved => panic!("Reserved unsupported"),
+            CellType::Blob(bytes) => *bytes as usize,
+            CellType::String(bytes) => *bytes as usize,
+        }
+    }
+
+    fn parse_value(&self, page: &Page, offset: PageOffset) -> (CellValue, BytesRead) {
+        let page_at = &page[offset..];
+        //let bytes: [u8; 2] = page_at.try_into().unwrap();
+        match self {
+            CellType::Null => (CellValue::Null, BytesRead(0)),
+            CellType::Int(bytes) => match bytes {
+                1 => (CellValue::Int(page_at[0] as u64), BytesRead(1)),
+                2 => (
+                    CellValue::Int(u16::from_be_bytes(page_at.try_into().unwrap()) as u64),
+                    BytesRead(2),
+                ),
+                3 => (
+                    CellValue::Int(
+                        u32::from_be_bytes([0, page_at[0], page_at[1], page_at[2]]) as u64
+                    ),
+                    BytesRead(3),
+                ),
+                4 => (
+                    CellValue::Int(u32::from_be_bytes(page_at.try_into().unwrap()) as u64),
+                    BytesRead(4),
+                ),
+                6 => (
+                    CellValue::Int(u64::from_be_bytes([
+                        0, 0, page_at[0], page_at[1], page_at[2], page_at[3], page_at[4],
+                        page_at[5],
+                    ])),
+                    BytesRead(6),
+                ),
+                8 => (
+                    CellValue::Int(u64::from_be_bytes(page_at.try_into().unwrap())),
+                    BytesRead(8),
+                ),
+                _ => unreachable!(),
+            },
+            CellType::Float64 => (
+                CellValue::Float64(f64::from_be_bytes(page_at.try_into().unwrap())),
+                BytesRead(8),
+            ),
+            CellType::BooleanFalse => (CellValue::Boolean(false), BytesRead(0)),
+            CellType::BooleanTrue => (CellValue::Boolean(true), BytesRead(0)),
+            CellType::Reserved => unimplemented!(),
+            CellType::Blob(size) => (
+                CellValue::Blob(page_at[0..*size].to_vec()),
+                BytesRead(*size as u16),
+            ),
+            CellType::String(size) => (
+                CellValue::String(String::from_utf8(page_at[0..*size].to_vec()).unwrap()),
+                BytesRead(*size as u16),
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialOrd, PartialEq)]
+enum CellValue {
+    Null,
+    Int(u64),
+    Float64(f64),
+    Boolean(bool),
+    //for now we copy, but it could be simply an address + size
+    Blob(Vec<u8>),
+    //for now we copy, but it could be simply an address + size
+    String(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DbHeader {
+    page_size: u16,
+    reserved_space_in_pages: u8,
 }
 
 fn main() -> Result<()> {
@@ -83,29 +446,249 @@ fn main() -> Result<()> {
         _ => {}
     }
 
+    let mut file = File::open(&args[1])?;
+    let mut page = [0; 4096];
+    file.read_exact(&mut page)?;
+
+    // The page size is stored at the 16th byte offset, using 2 bytes in big-endian order
+    #[allow(unused_variables)]
+    let page_size = u16::from_be_bytes([page[16], page[17]]);
+
+    // You can use print statements as follows for debugging, they'll be visible when running tests.
+    //eprintln!("Logs from your program will appear here!");
+
+    let reserved_space_in_pages = page[20];
+    if reserved_space_in_pages > 0 {
+        eprintln!("Reserved space in pages not supported yet - assumed 0");
+    }
+
+    let db_header = DbHeader {
+        page_size,
+        reserved_space_in_pages,
+    };
+
+    let first_page_header = PageHeader::new(&page[100..], true);
+
+    if first_page_header.page_type != PageType::LeafTableBTree {
+        panic!("Unsupported page type");
+    }
     // Parse command and act accordingly
     let command = &args[2];
     match command.as_str() {
         ".dbinfo" => {
-            let mut file = File::open(&args[1])?;
-            let mut page = [0; 4096];
-            file.read_exact(&mut page)?;
-
-            // The page size is stored at the 16th byte offset, using 2 bytes in big-endian order
-            #[allow(unused_variables)]
-            let page_size = u16::from_be_bytes([page[16], page[17]]);
-
-            // You can use print statements as follows for debugging, they'll be visible when running tests.
-            //eprintln!("Logs from your program will appear here!");
-
             // TODO: Uncomment the code below to pass the first stage
             println!("database page size: {}", page_size);
 
-            let header = PageHeader::new(&page[100..]);
-            println!("number of tables: {}", header.number_of_cells.0);
+            println!("number of tables: {}", first_page_header.number_of_cells.0);
+        }
+        ".tables" => {
+            let page = Page::new(first_page_header, db_header, page);
+            let parsed = page.parse_page();
+            for cell in parsed.cells.iter() {
+                let table_name_val = &cell.values[1];
+
+                let (CellValue::String(table_name), _) = table_name_val.read(&page) else {
+                    panic!("Unexpected read while trying to fetch tables")
+                };
+                println!("{}", table_name)
+            }
         }
         _ => bail!("Missing or invalid command passed: {}", command),
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    use crate::{PageOffset, Varint};
+
+    #[test]
+    fn test_2bytes_varint() {
+        let target: u64 = 0b1110010_1101001;
+        let bytes = [0b11110010, 0b01101001];
+        let (result, bytes_read) = Varint::parse(&bytes, PageOffset(0));
+        println!("result: {:64b}", result.0);
+        println!("target: {:64b}", target);
+        assert_eq!(target, result.0);
+        assert_eq!(bytes.len(), bytes_read.0 as usize)
+    }
+
+    #[test]
+    fn test_0xffff_varint() {
+        let target: u64 = 0b1111111111111111;
+        let bytes = [0b10000011, 0b11111111, 0b01111111];
+        let (result, bytes_read) = Varint::parse(&bytes, PageOffset(0));
+        println!("result: {:64b}", result.0);
+        println!("target: {:64b}", target);
+        assert_eq!(target, result.0);
+        assert_eq!(bytes.len(), bytes_read.0 as usize)
+    }
+    /**
+     * 0b10000001
+     * 0b00000001
+     * acc = 0
+     * acc << 7 = 0
+     *
+     */
+    #[test]
+    fn test_0xff_varint() {
+        let target: u64 = 0b11111111;
+        let bytes = [0b10000001, 0b01111111];
+        let (result, bytes_read) = Varint::parse(&bytes, PageOffset(0));
+        println!("result: {:64b}", result.0);
+        println!("target: {:64b}", target);
+        assert_eq!(target, result.0);
+        assert_eq!(bytes.len(), bytes_read.0 as usize)
+    }
+
+    #[test]
+    fn test_max_u64_varint() {
+        let target: u64 = 0xffffffffffffffff;
+        let bytes = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        let (result, bytes) = Varint::parse(&bytes, PageOffset(0));
+        println!("result: {:64b}", result.0);
+        println!("target: {:64b}", target);
+        assert_eq!(target, result.0);
+        assert_eq!(9, bytes.0)
+    }
+
+    #[test]
+    fn test_max_8byte_representable() {
+        let target: u64 = 0xff_ff_ff_ff_ff_ff_ff;
+        let bytes = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f];
+        let (result, bytes) = Varint::parse(&bytes, PageOffset(0));
+        println!("result: {:64b}", result.0);
+        println!("target: {:64b}", target);
+        assert_eq!(target, result.0);
+        assert_eq!(8, bytes.0)
+    }
+
+    #[test]
+    fn test_9bytes_varint() {
+        let target: u64 =
+            0b1000011_1101101_1100011_1001110_1111100_1100111_0010100_0111001_01101001;
+        let bytes = [
+            0b11000011u8,
+            0b11101101,
+            0b11100011,
+            0b11001110,
+            0b11111100,
+            0b11100111,
+            0b10010100,
+            0b10111001,
+            0b01101001,
+        ];
+        let (result, bytes) = Varint::parse(&bytes, PageOffset(0));
+        println!("result: {:64b}", result.0);
+        println!("target: {:64b}", target);
+        assert_eq!(target, result.0);
+        assert_eq!(9, bytes.0)
+    }
+
+    #[test]
+    fn test_9bytes_varint_last_8_bits_start_with_1() {
+        let target: u64 =
+            0b1000011_1101101_1100011_1001110_1111100_1100111_0010100_0111001_11101001;
+        let bytes = [
+            0b11000011u8,
+            0b11101101,
+            0b11100011,
+            0b11001110,
+            0b11111100,
+            0b11100111,
+            0b10010100,
+            0b10111001,
+            0b11101001,
+        ];
+        let (result, bytes) = Varint::parse(&bytes, PageOffset(0));
+        println!("result: {:64b}", result.0);
+        println!("target: {:64b}", target);
+        assert_eq!(target, result.0);
+        assert_eq!(9, bytes.0)
+    }
+
+    #[test]
+    fn test_8bytes_varint() {
+        let target: u64 = 0b1011010_1011010_1111000_1010011_1001110_0101000_1110010_1101001;
+        let bytes = [
+            0b11011010, 0b11011010, 0b11111000, 0b11010011, 0b11001110, 0b10101000, 0b11110010,
+            0b01101001,
+        ];
+        let (result, bytes_read) = Varint::parse(&bytes, PageOffset(0));
+        println!("result: {:64b}", result.0);
+        println!("target: {:64b}", target);
+        assert_eq!(target, result.0);
+        assert_eq!(bytes.len(), bytes_read.0 as usize)
+    }
+
+    #[test]
+    fn test_7bytes_varint() {
+        let target: u64 = 0b1011010_1111000_1010011_1001110_0101000_1110010_1101001;
+        let bytes = [
+            0b11011010, 0b11111000, 0b11010011, 0b11001110, 0b10101000, 0b11110010, 0b01101001,
+        ];
+        let (result, bytes_read) = Varint::parse(&bytes, PageOffset(0));
+        println!("result: {:64b}", result.0);
+        println!("target: {:64b}", target);
+        assert_eq!(target, result.0);
+        assert_eq!(bytes.len(), bytes_read.0 as usize)
+    }
+
+    #[test]
+    fn test_6bytes_varint() {
+        let target: u64 = 0b1111000_1010011_1001110_0101000_1110010_1101001;
+        let bytes = [
+            0b11111000, 0b11010011, 0b11001110, 0b10101000, 0b11110010, 0b01101001,
+        ];
+        let (result, bytes_read) = Varint::parse(&bytes, PageOffset(0));
+        println!("result: {:64b}", result.0);
+        println!("target: {:64b}", target);
+        assert_eq!(target, result.0);
+        assert_eq!(bytes.len(), bytes_read.0 as usize)
+    }
+
+    #[test]
+    fn test_5bytes_varint() {
+        let target: u64 = 0b1010011_1001110_0101000_1110010_1101001;
+        let bytes = [0b11010011, 0b11001110, 0b10101000, 0b11110010, 0b01101001];
+        let (result, bytes_read) = Varint::parse(&bytes, PageOffset(0));
+        println!("result: {:64b}", result.0);
+        println!("target: {:64b}", target);
+        assert_eq!(target, result.0);
+        assert_eq!(bytes.len(), bytes_read.0 as usize)
+    }
+
+    #[test]
+    fn test_4bytes_varint() {
+        let target: u64 = 0b1001110_0101000_1110010_1101001;
+        let bytes = [0b11001110, 0b10101000, 0b11110010, 0b01101001];
+        let (result, bytes_read) = Varint::parse(&bytes, PageOffset(0));
+        println!("result: {:64b}", result.0);
+        println!("target: {:64b}", target);
+        assert_eq!(target, result.0);
+        assert_eq!(bytes.len(), bytes_read.0 as usize)
+    }
+
+    #[test]
+    fn test_3bytes_varint() {
+        let target: u64 = 0b0101000_1110010_1101001;
+        let bytes = [0b10101000, 0b11110010, 0b01101001];
+        let (result, bytes_read) = Varint::parse(&bytes, PageOffset(0));
+        println!("result: {:64b}", result.0);
+        println!("target: {:64b}", target);
+        assert_eq!(target, result.0);
+        assert_eq!(bytes.len(), bytes_read.0 as usize)
+    }
+
+    #[test]
+    fn test_1byte_varint() {
+        let target: u64 = 0b01101001;
+        let bytes = [0b01101001];
+        let (result, bytes_read) = Varint::parse(&bytes, PageOffset(0));
+        println!("result: {:64b}", result.0);
+        println!("target: {:64b}", target);
+        assert_eq!(target, result.0);
+        assert_eq!(bytes.len(), bytes_read.0 as usize)
+    }
 }
