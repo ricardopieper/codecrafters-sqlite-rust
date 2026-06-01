@@ -373,30 +373,30 @@ impl CellType {
         match self {
             CellType::Null => (CellValue::Null, BytesRead(0)),
             CellType::Int(bytes) => match bytes {
-                1 => (CellValue::Int(page_at[0] as u64), BytesRead(1)),
+                1 => (CellValue::Int(page_at[0] as i64), BytesRead(1)),
                 2 => (
-                    CellValue::Int(u16::from_be_bytes(page_at.try_into().unwrap()) as u64),
+                    CellValue::Int(i16::from_be_bytes(page_at.try_into().unwrap()) as i64),
                     BytesRead(2),
                 ),
                 3 => (
                     CellValue::Int(
-                        u32::from_be_bytes([0, page_at[0], page_at[1], page_at[2]]) as u64
+                        i32::from_be_bytes([0, page_at[0], page_at[1], page_at[2]]) as i64
                     ),
                     BytesRead(3),
                 ),
                 4 => (
-                    CellValue::Int(u32::from_be_bytes(page_at.try_into().unwrap()) as u64),
+                    CellValue::Int(i32::from_be_bytes(page_at.try_into().unwrap()) as i64),
                     BytesRead(4),
                 ),
                 6 => (
-                    CellValue::Int(u64::from_be_bytes([
+                    CellValue::Int(i64::from_be_bytes([
                         0, 0, page_at[0], page_at[1], page_at[2], page_at[3], page_at[4],
                         page_at[5],
                     ])),
                     BytesRead(6),
                 ),
                 8 => (
-                    CellValue::Int(u64::from_be_bytes(page_at.try_into().unwrap())),
+                    CellValue::Int(i64::from_be_bytes(page_at.try_into().unwrap())),
                     BytesRead(8),
                 ),
                 _ => unreachable!(),
