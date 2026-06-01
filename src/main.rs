@@ -423,7 +423,7 @@ impl CellType {
 #[derive(Debug, Clone, PartialOrd, PartialEq)]
 enum CellValue {
     Null,
-    Int(u64),
+    Int(i64),
     Float64(f64),
     Boolean(bool),
     //for now we copy, but it could be simply an address + size
@@ -436,6 +436,49 @@ enum CellValue {
 struct DbHeader {
     page_size: u16,
     reserved_space_in_pages: u8,
+}
+
+struct TableSchema {
+    name: String,
+    rootpage: u32,
+}
+
+impl TableSchema {
+    fn read(&self, file: &File, db_header: DbHeader) -> Page {
+        let mut bytes = [0; 4096];
+        file.read_at(&mut bytes, (self.rootpage as u64 - 1) * 4096)
+            .unwrap();
+        let table_header = PageHeader::new(&bytes, false);
+        Page::new(table_header, db_header, bytes)
+    }
+}
+
+struct DatabaseSchemas {
+    tables: Vec<TableSchema>,
+}
+
+impl DatabaseSchemas {
+    fn read(page: &Page) -> DatabaseSchemas {
+        let parsed = page.parse_page();
+
+        let mut schemas = DatabaseSchemas { tables: vec![] };
+        for cell in parsed.cells.iter() {
+            let table_name_val = &cell.values[1];
+
+            let (CellValue::String(table_name), _) = table_name_val.read(&page) else {
+                panic!("Unexpected read while trying to fetch tables")
+            };
+
+            let (CellValue::Int(page), _) = cell.values[3].read(&page) else {
+                panic!("Rootpage not found")
+            };
+            schemas.tables.push(TableSchema {
+                name: table_name,
+                rootpage: page as u32,
+            });
+        }
+        schemas
+    }
 }
 
 fn main() -> Result<()> {
@@ -497,34 +540,11 @@ fn main() -> Result<()> {
         query => {
             let table = query.split(" ").last().unwrap();
             let page = Page::new(first_page_header, db_header, page);
-            let parsed = page.parse_page();
-            let mut rootpage = None;
-            for cell in parsed.cells.iter() {
-                let table_name_val = &cell.values[1];
+            let schemas = DatabaseSchemas::read(&page);
+            let table_schema = schemas.tables.iter().find(|x| x.name == table).unwrap();
+            let table_page = table_schema.read(&file, db_header);
 
-                let (CellValue::String(table_name), _) = table_name_val.read(&page) else {
-                    panic!("Unexpected read while trying to fetch tables")
-                };
-                if table_name == table {
-                    let (CellValue::Int(page), _) = cell.values[3].read(&page) else {
-                        panic!("Rootpage not found")
-                    };
-                    rootpage = Some(page);
-                    break;
-                }
-            }
-            let Some(rootpage) = rootpage else {
-                panic!("Rootpage not found after iterating sqlite_schema");
-            };
-            //println!("Reading at rootpage {rootpage}");
-            //page 1 starts at index 0
-            //page 2 starts at index 4096
-            //page N starts at (N-1) * 4096
-            let mut page = [0; 4096];
-            file.read_at(&mut page, (rootpage - 1) * 4096)?;
-            let table_header = PageHeader::new(&page, false);
-
-            println!("{}", table_header.number_of_cells.0);
+            println!("{}", table_page.header.number_of_cells.0);
         }
         _ => bail!("Missing or invalid command passed: {}", command),
     }
