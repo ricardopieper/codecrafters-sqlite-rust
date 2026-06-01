@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::prelude::*;
 use std::num::NonZeroU64;
 use std::ops::{Add, Index};
+use std::os::unix::fs::FileExt;
 
 #[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
 enum PageType {
@@ -492,6 +493,38 @@ fn main() -> Result<()> {
                 };
                 println!("{}", table_name)
             }
+        }
+        query => {
+            let table = query.split(" ").last().unwrap();
+            let page = Page::new(first_page_header, db_header, page);
+            let parsed = page.parse_page();
+            let mut rootpage = None;
+            for cell in parsed.cells.iter() {
+                let table_name_val = &cell.values[1];
+
+                let (CellValue::String(table_name), _) = table_name_val.read(&page) else {
+                    panic!("Unexpected read while trying to fetch tables")
+                };
+                if table_name == table {
+                    let (CellValue::Int(page), _) = cell.values[3].read(&page) else {
+                        panic!("Rootpage not found")
+                    };
+                    rootpage = Some(page);
+                    break;
+                }
+            }
+            let Some(rootpage) = rootpage else {
+                panic!("Rootpage not found after iterating sqlite_schema");
+            };
+            //println!("Reading at rootpage {rootpage}");
+            //page 1 starts at index 0
+            //page 2 starts at index 4096
+            //page N starts at (N-1) * 4096
+            let mut page = [0; 4096];
+            file.read_at(&mut page, (rootpage - 1) * 4096)?;
+            let table_header = PageHeader::new(&page, false);
+
+            println!("{}", table_header.number_of_cells.0);
         }
         _ => bail!("Missing or invalid command passed: {}", command),
     }
