@@ -28,11 +28,11 @@ impl PageType {
 struct Page {
     header: PageHeader,
     db_header: DbHeader,
-    bytes: [u8; 4096],
+    bytes: Vec<u8>,
 }
 
 impl Page {
-    fn new(header: PageHeader, db_header: DbHeader, bytes: [u8; 4096]) -> Self {
+    fn new(header: PageHeader, db_header: DbHeader, bytes: Vec<u8>) -> Self {
         Page {
             header,
             db_header,
@@ -445,9 +445,12 @@ struct TableSchema {
 
 impl TableSchema {
     fn read(&self, file: &File, db_header: DbHeader) -> Page {
-        let mut bytes = [0; 4096];
-        file.read_at(&mut bytes, (self.rootpage as u64 - 1) * 4096)
-            .unwrap();
+        let mut bytes = vec![0; db_header.page_size as usize];
+        file.read_at(
+            &mut bytes,
+            (self.rootpage as u64 - 1) * db_header.page_size as u64,
+        )
+        .unwrap();
         let table_header = PageHeader::new(&bytes, false);
         Page::new(table_header, db_header, bytes)
     }
@@ -491,17 +494,17 @@ fn main() -> Result<()> {
     }
 
     let mut file = File::open(&args[1])?;
-    let mut page = [0; 4096];
-    file.read_exact(&mut page)?;
+    let mut first_page = [0; 100];
+    file.read_exact(&mut first_page)?;
 
     // The page size is stored at the 16th byte offset, using 2 bytes in big-endian order
     #[allow(unused_variables)]
-    let page_size = u16::from_be_bytes([page[16], page[17]]);
+    let page_size = u16::from_be_bytes([first_page[16], first_page[17]]);
 
     // You can use print statements as follows for debugging, they'll be visible when running tests.
     //eprintln!("Logs from your program will appear here!");
 
-    let reserved_space_in_pages = page[20];
+    let reserved_space_in_pages = first_page[20];
     if reserved_space_in_pages > 0 {
         eprintln!("Reserved space in pages not supported yet - assumed 0");
     }
@@ -511,7 +514,9 @@ fn main() -> Result<()> {
         reserved_space_in_pages,
     };
 
-    let first_page_header = PageHeader::new(&page[100..], true);
+    let mut first_page = vec![0; page_size as usize];
+    file.read_exact(&mut first_page)?;
+    let first_page_header = PageHeader::new(&first_page[100..], true);
 
     if first_page_header.page_type != PageType::LeafTableBTree {
         panic!("Unsupported page type");
@@ -526,7 +531,7 @@ fn main() -> Result<()> {
             println!("number of tables: {}", first_page_header.number_of_cells.0);
         }
         ".tables" => {
-            let page = Page::new(first_page_header, db_header, page);
+            let page = Page::new(first_page_header, db_header, first_page);
             let parsed = page.parse_page();
             for cell in parsed.cells.iter() {
                 let table_name_val = &cell.values[1];
@@ -539,7 +544,7 @@ fn main() -> Result<()> {
         }
         query => {
             let table = query.split(" ").last().unwrap();
-            let page = Page::new(first_page_header, db_header, page);
+            let page = Page::new(first_page_header, db_header, first_page);
             let schemas = DatabaseSchemas::read(&page);
             let table_schema = schemas.tables.iter().find(|x| x.name == table).unwrap();
             let table_page = table_schema.read(&file, db_header);
