@@ -446,7 +446,7 @@ struct TableSchema {
 impl TableSchema {
     fn read(&self, file: &File, db_header: DbHeader) -> Page {
         let mut bytes = vec![0; db_header.page_size as usize];
-        file.read_at(
+        file.read_exact_at(
             &mut bytes,
             (self.rootpage as u64 - 1) * db_header.page_size as u64,
         )
@@ -493,9 +493,9 @@ fn main() -> Result<()> {
         _ => {}
     }
 
-    let mut file = File::open(&args[1])?;
+    let file = File::open(&args[1])?;
     let mut first_page = [0; 100];
-    file.read_exact(&mut first_page)?;
+    file.read_exact_at(&mut first_page, 0)?;
 
     // The page size is stored at the 16th byte offset, using 2 bytes in big-endian order
     #[allow(unused_variables)]
@@ -515,7 +515,7 @@ fn main() -> Result<()> {
     };
 
     let mut first_page = vec![0; page_size as usize];
-    file.read_exact(&mut first_page)?;
+    file.read_exact_at(&mut first_page, 0)?;
     let first_page_header = PageHeader::new(&first_page[100..], true);
 
     if first_page_header.page_type != PageType::LeafTableBTree {
