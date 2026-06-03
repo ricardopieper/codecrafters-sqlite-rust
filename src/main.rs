@@ -636,7 +636,7 @@ fn main() -> Result<()> {
 
             if fields.len() == 1 && fields[0] == "count(*)" {
                 let table_page = table_schema.read(&file, db_header);
-                println!("{}", page.header.number_of_cells.0);
+                println!("{}", table_page.header.number_of_cells.0);
             } else {
                 let parsed_create_table = parse_sql_create_table(&table_schema.sql_create_table);
                 let (_, table_layout) = match parsed_create_table {
@@ -690,8 +690,6 @@ fn main() -> Result<()> {
                     println!("{}", r.join(","))
                 }
             }
-
-
         }
         _ => bail!("Missing or invalid command passed: {}", command),
     }
