@@ -687,7 +687,7 @@ fn main() -> Result<()> {
                     result.push(string_reps);
                 }
                 for r in result {
-                    println!("{}", r.join(","))
+                    println!("{}", r.join("|"))
                 }
             }
         }
