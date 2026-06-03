@@ -1,4 +1,33 @@
 use anyhow::{Result, bail};
+use nom::AsChar;
+use nom::HexDisplay;
+use nom::IResult;
+use nom::Parser;
+use nom::branch::alt;
+use nom::bytes::tag_no_case;
+use nom::bytes::take_while1;
+use nom::character::complete::alphanumeric1;
+use nom::character::complete::multispace0;
+use nom::character::streaming::alpha1;
+use nom::character::streaming::alphanumeric0;
+use nom::character::streaming::multispace1;
+use nom::combinator::opt;
+use nom::combinator::recognize;
+use nom::error::Error;
+use nom::error::ParseError;
+use nom::error::context;
+use nom::multi::many0;
+use nom::multi::many0_count;
+use nom::multi::many1;
+use nom::multi::separated_list0;
+use nom::multi::separated_list1;
+use nom::sequence;
+use nom::sequence::delimited;
+use nom::sequence::preceded;
+use nom::sequence::separated_pair;
+use nom::sequence::terminated;
+use nom_language::error::VerboseError;
+use nom_language::error::convert_error;
 use std::fs::File;
 use std::io::prelude::*;
 use std::num::NonZeroU64;
@@ -128,6 +157,7 @@ impl Page {
     }
 }
 
+#[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
 struct CellValuePointer {
     cell_type: CellType,
     positioned_at: PageOffset,
@@ -441,6 +471,7 @@ struct DbHeader {
 struct TableSchema {
     name: String,
     rootpage: u32,
+    sql_create_table: String,
 }
 
 impl TableSchema {
@@ -472,16 +503,68 @@ impl DatabaseSchemas {
                 panic!("Unexpected read while trying to fetch tables")
             };
 
-            let (CellValue::Int(page), _) = cell.values[3].read(&page) else {
+            let (CellValue::Int(rootpage), _) = cell.values[3].read(&page) else {
                 panic!("Rootpage not found")
+            };
+            let (CellValue::String(sql), _) = cell.values[4].read(&page) else {
+                panic!("SQL not found")
             };
             schemas.tables.push(TableSchema {
                 name: table_name,
-                rootpage: page as u32,
+                rootpage: rootpage as u32,
+                sql_create_table: sql,
             });
         }
         schemas
     }
+}
+
+#[derive(Eq, PartialEq, Debug, Clone)]
+enum AstSQL {
+    Select { fields: Vec<String>, from: String },
+}
+
+#[derive(Eq, PartialEq, Debug, Clone)]
+struct AstTableField {
+    name: String,
+    field_type: String,
+    is_pk: bool,
+    is_autoincrement: bool,
+    is_not_null: bool,
+}
+
+#[derive(Eq, PartialEq, Debug, Clone)]
+struct AstCreateTable {
+    table_name: String,
+    fields: Vec<AstTableField>,
+}
+
+pub use nom::bytes::complete::tag;
+use nom::combinator::value;
+
+fn parse_sql_select(input: &str) -> IResult<&str, AstSQL> {
+    let fields_parser = separated_list1(tag(","), preceded(multispace0, alphanumeric1));
+
+    preceded(
+        (multispace0, tag("select")),
+        separated_pair(
+            fields_parser,
+            (multispace1, tag("from"), multispace1),
+            alphanumeric1,
+        ),
+    )
+    .map(|(fields, table)| AstSQL::Select {
+        fields: fields.into_iter().map(|x: &str| x.to_string()).collect(),
+        from: table.to_string(),
+    })
+    .parse(input)
+}
+
+pub fn ws<'a, O, E: ParseError<&'a str>, F>(inner: F) -> impl Parser<&'a str, Output = O, Error = E>
+where
+    F: Parser<&'a str, Output = O, Error = E>,
+{
+    delimited(multispace0, inner, multispace0)
 }
 
 fn main() -> Result<()> {
@@ -543,13 +626,62 @@ fn main() -> Result<()> {
             }
         }
         query => {
-            let table = query.split(" ").last().unwrap();
+            let (_, parsed_sql) = parse_sql_select(query).unwrap();
+            let AstSQL::Select { fields, from } = parsed_sql;
             let page = Page::new(first_page_header, db_header, first_page);
             let schemas = DatabaseSchemas::read(&page);
-            let table_schema = schemas.tables.iter().find(|x| x.name == table).unwrap();
-            let table_page = table_schema.read(&file, db_header);
+            let table_schema = schemas.tables.iter().find(|x| x.name == from).unwrap();
 
-            println!("{}", table_page.header.number_of_cells.0);
+            let parsed_create_table = parse_sql_create_table(&table_schema.sql_create_table);
+
+            let (_, table_layout) = match parsed_create_table {
+                Ok(r) => r,
+                Err(e) => match e {
+                    nom::Err::Incomplete(needed) => panic!("Needed: {needed:?}"),
+                    nom::Err::Error(e) | nom::Err::Failure(e) => {
+                        let err_dbg = format!("{e:?}");
+                        let human_readable =
+                            convert_error(table_schema.sql_create_table.as_str(), e);
+                        panic!("Failed to parse sql statement!\n{human_readable}\n{err_dbg}");
+                    }
+                },
+            };
+
+            let mut result: Vec<Vec<String>> = vec![];
+            let indices_on_records: Vec<_> = fields
+                .iter()
+                .map(|f| {
+                    table_layout
+                        .fields
+                        .iter()
+                        .position(|layout_field| {
+                            layout_field.name.to_lowercase() == f.to_lowercase()
+                        })
+                        .expect("Table does not contain one of the fields")
+                })
+                .collect();
+
+            let table_page = table_schema.read(&file, db_header);
+            let parsed = table_page.parse_page();
+            for cell in parsed.cells.iter() {
+                let mut string_reps = vec![];
+                let cell_values = indices_on_records.iter().map(|i| cell.values[*i]);
+                for cell_value in cell_values {
+                    let (value, _) = cell_value.read(&table_page);
+                    string_reps.push(match value {
+                        CellValue::Null => "<NULL>".to_string(),
+                        CellValue::Int(i) => i.to_string(),
+                        CellValue::Float64(f) => f.to_string(),
+                        CellValue::Boolean(b) => b.to_string(),
+                        CellValue::Blob(items) => items.to_hex(64),
+                        CellValue::String(s) => s,
+                    })
+                }
+                result.push(string_reps);
+            }
+            for r in result {
+                println!("{}", r.join(","))
+            }
         }
         _ => bail!("Missing or invalid command passed: {}", command),
     }
@@ -557,9 +689,292 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn parse_sql_create_table(input: &str) -> IResult<&str, AstCreateTable, VerboseError<&str>> {
+    fn identifier(input: &str) -> IResult<&str, &str, VerboseError<&str>> {
+        recognize((
+            alt((alpha1, tag("_"))),
+            many0(alt((alphanumeric1, tag("_")))),
+        ))
+        .parse(input)
+    }
+
+    let create_table_prefix = (tag_no_case("create"), multispace1, tag_no_case("table"));
+    let create_table = ws(create_table_prefix);
+
+    let create_table_with_name = context("table name", preceded(create_table, identifier));
+
+    let field = (
+        context("field name", preceded(multispace0, identifier)),
+        context("field type", opt(preceded(multispace1, identifier))),
+        context(
+            "field primary key",
+            opt(preceded(
+                multispace1,
+                value(
+                    (),
+                    (tag_no_case("primary"), multispace1, tag_no_case("key")),
+                ),
+            )),
+        ),
+        context(
+            "field autoincrement",
+            opt(value(
+                (),
+                preceded(multispace1, tag_no_case("autoincrement")),
+            )),
+        ),
+        context(
+            "field not null",
+            opt(preceded(
+                multispace1,
+                alt((
+                    value(true, (tag_no_case("not"), multispace1, tag_no_case("null"))),
+                    value(false, tag_no_case("null")),
+                )),
+            )),
+        ),
+    );
+
+    let table_parse = separated_pair(
+        create_table_with_name,
+        (multispace0, tag("("), multispace0),
+        context("table fields", separated_list0(ws(tag(",")), field)),
+    );
+
+    let end_parse = terminated(table_parse, (multispace0, tag(")"), multispace0));
+
+    end_parse
+        .map(|(table_name, table)| AstCreateTable {
+            table_name: table_name.to_string(),
+            fields: table
+                .iter()
+                .map(|(field, ty, pk, autoinc, nullability)| AstTableField {
+                    name: field.to_string(),
+                    field_type: ty.unwrap_or("BLOB").to_string(),
+                    is_pk: pk.is_some(),
+                    is_autoincrement: autoinc.is_some(),
+                    is_not_null: nullability.to_owned().unwrap_or(false),
+                })
+                .collect(),
+        })
+        .parse(input)
+}
+
 #[cfg(test)]
 mod test {
-    use crate::{PageOffset, Varint};
+    use nom_language::error::convert_error;
+
+    use crate::{
+        AstCreateTable, AstSQL, AstTableField, PageOffset, Varint, parse_sql_create_table,
+        parse_sql_select,
+    };
+
+    #[test]
+    fn test_sql_parse_create_table_oranges() {
+        let input = "CREATE TABLE oranges (
+	id integer primary key autoincrement,
+	name text,
+	description text
+)";
+        let result = parse_sql_create_table(input);
+
+        match result {
+            Ok((leftover_input, output)) => {
+                assert_eq!(leftover_input, "");
+                assert_eq!(
+                    output,
+                    AstCreateTable {
+                        table_name: "oranges".to_string(),
+                        fields: vec![
+                            AstTableField {
+                                name: "id".to_string(),
+                                field_type: "integer".to_string(),
+                                is_pk: true,
+                                is_autoincrement: true,
+                                is_not_null: false
+                            },
+                            AstTableField {
+                                name: "name".to_string(),
+                                field_type: "text".to_string(),
+                                is_pk: false,
+                                is_autoincrement: false,
+                                is_not_null: false
+                            },
+                            AstTableField {
+                                name: "description".to_string(),
+                                field_type: "text".to_string(),
+                                is_pk: false,
+                                is_autoincrement: false,
+                                is_not_null: false
+                            }
+                        ]
+                    }
+                )
+            }
+            Err(e) => match e {
+                nom::Err::Incomplete(needed) => println!("Needed: {needed:?}"),
+                nom::Err::Error(e) | nom::Err::Failure(e) => {
+                    let err_dbg = format!("{e:?}");
+                    let human_readable = convert_error(input, e);
+                    panic!("Failed!\n{human_readable}\n{err_dbg}")
+                }
+            },
+        }
+    }
+
+    #[test]
+    fn test_sql_parse_create_table_apples() {
+        let input = "CREATE TABLE apples(
+	id integer primary key autoincrement,
+	name text,
+	color text)";
+        let result = parse_sql_create_table(input);
+
+        match result {
+            Ok((leftover_input, output)) => {
+                assert_eq!(leftover_input, "");
+                assert_eq!(
+                    output,
+                    AstCreateTable {
+                        table_name: "apples".to_string(),
+                        fields: vec![
+                            AstTableField {
+                                name: "id".to_string(),
+                                field_type: "integer".to_string(),
+                                is_pk: true,
+                                is_autoincrement: true,
+                                is_not_null: false
+                            },
+                            AstTableField {
+                                name: "name".to_string(),
+                                field_type: "text".to_string(),
+                                is_pk: false,
+                                is_autoincrement: false,
+                                is_not_null: false
+                            },
+                            AstTableField {
+                                name: "color".to_string(),
+                                field_type: "text".to_string(),
+                                is_pk: false,
+                                is_autoincrement: false,
+                                is_not_null: false
+                            }
+                        ]
+                    }
+                )
+            }
+            Err(e) => match e {
+                nom::Err::Incomplete(needed) => println!("Needed: {needed:?}"),
+                nom::Err::Error(e) | nom::Err::Failure(e) => {
+                    let err_dbg = format!("{e:?}");
+                    let human_readable = convert_error(input, e);
+                    panic!("Failed!\n{human_readable}\n{err_dbg}")
+                }
+            },
+        }
+    }
+
+    #[test]
+    fn test_sql_parse_create_table_one_field_only_inline() {
+        let input = "CREATE TABLE apples(id integer primary key autoincrement)";
+        let result = parse_sql_create_table(input);
+
+        match result {
+            Ok((leftover_input, output)) => {
+                assert_eq!(leftover_input, "");
+                assert_eq!(
+                    output,
+                    AstCreateTable {
+                        table_name: "apples".to_string(),
+                        fields: vec![AstTableField {
+                            name: "id".to_string(),
+                            field_type: "integer".to_string(),
+                            is_pk: true,
+                            is_autoincrement: true,
+                            is_not_null: false
+                        }]
+                    }
+                )
+            }
+            Err(e) => match e {
+                nom::Err::Incomplete(needed) => println!("Needed: {needed:?}"),
+                nom::Err::Error(e) | nom::Err::Failure(e) => {
+                    let err_dbg = format!("{e:?}");
+                    let human_readable = convert_error(input, e);
+                    panic!("Failed!\n{human_readable}\n{err_dbg}")
+                }
+            },
+        }
+    }
+
+    #[test]
+    fn test_sql_parse_create_table_no_fields() {
+        let input = "CREATE TABLE apples()";
+        let result = parse_sql_create_table(input);
+
+        match result {
+            Ok((leftover_input, output)) => {
+                assert_eq!(leftover_input, "");
+                assert_eq!(
+                    output,
+                    AstCreateTable {
+                        table_name: "apples".to_string(),
+                        fields: vec![]
+                    }
+                )
+            }
+            Err(e) => match e {
+                nom::Err::Incomplete(needed) => println!("Needed: {needed:?}"),
+                nom::Err::Error(e) | nom::Err::Failure(e) => {
+                    let err_dbg = format!("{e:?}");
+                    let human_readable = convert_error(input, e);
+                    panic!("Failed!\n{human_readable}\n{err_dbg}")
+                }
+            },
+        }
+    }
+
+    #[test]
+    fn test_sql_parse_create_table_no_field_types() {
+        let input = "CREATE TABLE sqlite_sequence(name,seq)";
+        let result = parse_sql_create_table(input);
+
+        match result {
+            Ok((leftover_input, output)) => {
+                assert_eq!(leftover_input, "");
+                assert_eq!(
+                    output,
+                    AstCreateTable {
+                        table_name: "sqlite_sequence".to_string(),
+                        fields: vec![
+                            AstTableField {
+                                name: "name".to_string(),
+                                field_type: "BLOB".to_string(),
+                                is_pk: false,
+                                is_autoincrement: false,
+                                is_not_null: false
+                            },
+                            AstTableField {
+                                name: "seq".to_string(),
+                                field_type: "BLOB".to_string(),
+                                is_pk: false,
+                                is_autoincrement: false,
+                                is_not_null: false
+                            }
+                        ]
+                    }
+                )
+            }
+            Err(e) => match e {
+                nom::Err::Incomplete(needed) => println!("Needed: {needed:?}"),
+                nom::Err::Error(e) | nom::Err::Failure(e) => {
+                    let err_dbg = format!("{e:?}");
+                    let human_readable = convert_error(input, e);
+                    panic!("Failed!\n{human_readable}\n{err_dbg}")
+                }
+            },
+        }
+    }
 
     #[test]
     fn test_2bytes_varint() {
@@ -614,7 +1029,7 @@ mod test {
     #[test]
     fn test_min_u64_varint() {
         let target: i64 = -9_223_372_036_854_775_808i64;
-        let bytes = [0b11000000, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80];
+        let bytes = [0b11000000, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00];
         let (result, bytes) = Varint::parse(&bytes, PageOffset(0));
         println!("result: {:64b}", result.0);
         println!("target: {:64b}", target);
@@ -759,5 +1174,32 @@ mod test {
         println!("target: {:64b}", target);
         assert_eq!(target, result.0);
         assert_eq!(bytes.len(), bytes_read.0 as usize)
+    }
+
+    #[test]
+    fn test_sql_parsing() {
+        let (leftover_input, output) = parse_sql_select("select field from table").unwrap();
+        assert_eq!(leftover_input, "");
+        assert_eq!(
+            output,
+            AstSQL::Select {
+                fields: vec!["field".to_string()],
+                from: "table".to_string()
+            }
+        )
+    }
+
+    #[test]
+    fn test_sql_parsing_many_fields() {
+        let (leftover_input, output) =
+            parse_sql_select("select field1, field2 from table").unwrap();
+        assert_eq!(leftover_input, "");
+        assert_eq!(
+            output,
+            AstSQL::Select {
+                fields: vec!["field1".to_string(), "field2".to_string()],
+                from: "table".to_string()
+            }
+        )
     }
 }
