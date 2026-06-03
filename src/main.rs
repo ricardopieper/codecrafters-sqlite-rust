@@ -543,7 +543,9 @@ pub use nom::bytes::complete::tag;
 use nom::combinator::value;
 
 fn parse_sql_select(input: &str) -> IResult<&str, AstSQL> {
-    let fields_parser = separated_list1(tag(","), preceded(multispace0, alphanumeric1));
+    let field = preceded(multispace0, alt((tag_no_case("count(*)"), alphanumeric1)));
+
+    let fields_parser = separated_list1(tag(","), field);
 
     preceded(
         (multispace0, tag("select")),
