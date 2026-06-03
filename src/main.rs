@@ -634,58 +634,64 @@ fn main() -> Result<()> {
             let schemas = DatabaseSchemas::read(&page);
             let table_schema = schemas.tables.iter().find(|x| x.name == from).unwrap();
 
-            let parsed_create_table = parse_sql_create_table(&table_schema.sql_create_table);
-
-            let (_, table_layout) = match parsed_create_table {
-                Ok(r) => r,
-                Err(e) => match e {
-                    nom::Err::Incomplete(needed) => panic!("Needed: {needed:?}"),
-                    nom::Err::Error(e) | nom::Err::Failure(e) => {
-                        let err_dbg = format!("{e:?}");
-                        let human_readable =
-                            convert_error(table_schema.sql_create_table.as_str(), e);
-                        panic!("Failed to parse sql statement!\n{human_readable}\n{err_dbg}");
-                    }
-                },
-            };
-
-            let mut result: Vec<Vec<String>> = vec![];
-            let indices_on_records: Vec<_> = fields
-                .iter()
-                .map(|f| {
-                    let pos = table_layout.fields.iter().position(|layout_field| {
-                        layout_field.name.to_lowercase() == f.to_lowercase()
-                    });
-                    match pos {
-                        Some(i) => i,
-                        None => {
-                            panic!("Field not found: {}", f)
+            if fields.len() == 1 && fields[0] == "count(*)" {
+                let table_page = table_schema.read(&file, db_header);
+                println!("{}", page.header.number_of_cells.0);
+            } else {
+                let parsed_create_table = parse_sql_create_table(&table_schema.sql_create_table);
+                let (_, table_layout) = match parsed_create_table {
+                    Ok(r) => r,
+                    Err(e) => match e {
+                        nom::Err::Incomplete(needed) => panic!("Needed: {needed:?}"),
+                        nom::Err::Error(e) | nom::Err::Failure(e) => {
+                            let err_dbg = format!("{e:?}");
+                            let human_readable =
+                                convert_error(table_schema.sql_create_table.as_str(), e);
+                            panic!("Failed to parse sql statement!\n{human_readable}\n{err_dbg}");
                         }
-                    }
-                })
-                .collect();
+                    },
+                };
 
-            let table_page = table_schema.read(&file, db_header);
-            let parsed = table_page.parse_page();
-            for cell in parsed.cells.iter() {
-                let mut string_reps = vec![];
-                let cell_values = indices_on_records.iter().map(|i| cell.values[*i]);
-                for cell_value in cell_values {
-                    let (value, _) = cell_value.read(&table_page);
-                    string_reps.push(match value {
-                        CellValue::Null => "<NULL>".to_string(),
-                        CellValue::Int(i) => i.to_string(),
-                        CellValue::Float64(f) => f.to_string(),
-                        CellValue::Boolean(b) => b.to_string(),
-                        CellValue::Blob(items) => items.to_hex(64),
-                        CellValue::String(s) => s,
+                let mut result: Vec<Vec<String>> = vec![];
+                let indices_on_records: Vec<_> = fields
+                    .iter()
+                    .map(|f| {
+                        let pos = table_layout.fields.iter().position(|layout_field| {
+                            layout_field.name.to_lowercase() == f.to_lowercase()
+                        });
+                        match pos {
+                            Some(i) => i,
+                            None => {
+                                panic!("Field not found: {}", f)
+                            }
+                        }
                     })
+                    .collect();
+
+                let table_page = table_schema.read(&file, db_header);
+                let parsed = table_page.parse_page();
+                for cell in parsed.cells.iter() {
+                    let mut string_reps = vec![];
+                    let cell_values = indices_on_records.iter().map(|i| cell.values[*i]);
+                    for cell_value in cell_values {
+                        let (value, _) = cell_value.read(&table_page);
+                        string_reps.push(match value {
+                            CellValue::Null => "<NULL>".to_string(),
+                            CellValue::Int(i) => i.to_string(),
+                            CellValue::Float64(f) => f.to_string(),
+                            CellValue::Boolean(b) => b.to_string(),
+                            CellValue::Blob(items) => items.to_hex(64),
+                            CellValue::String(s) => s,
+                        })
+                    }
+                    result.push(string_reps);
                 }
-                result.push(string_reps);
+                for r in result {
+                    println!("{}", r.join(","))
+                }
             }
-            for r in result {
-                println!("{}", r.join(","))
-            }
+
+
         }
         _ => bail!("Missing or invalid command passed: {}", command),
     }
