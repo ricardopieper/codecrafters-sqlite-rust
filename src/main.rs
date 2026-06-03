@@ -653,13 +653,15 @@ fn main() -> Result<()> {
             let indices_on_records: Vec<_> = fields
                 .iter()
                 .map(|f| {
-                    table_layout
-                        .fields
-                        .iter()
-                        .position(|layout_field| {
-                            layout_field.name.to_lowercase() == f.to_lowercase()
-                        })
-                        .expect("Table does not contain one of the fields")
+                    let pos = table_layout.fields.iter().position(|layout_field| {
+                        layout_field.name.to_lowercase() == f.to_lowercase()
+                    });
+                    match pos {
+                        Some(i) => i,
+                        None => {
+                            panic!("Field not found: {}", f)
+                        }
+                    }
                 })
                 .collect();
 
