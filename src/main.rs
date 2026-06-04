@@ -6,7 +6,6 @@ use nom_language::error::convert_error;
 use std::fs::File;
 use std::ops::{Add, Index};
 use std::os::unix::fs::FileExt;
-use std::range::Range;
 
 use crate::Value::Boolean;
 use crate::parser::{AstSQL, TableLayout};
