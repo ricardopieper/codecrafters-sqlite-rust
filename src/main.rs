@@ -1,38 +1,17 @@
+mod parser;
+
 use anyhow::{Result, bail};
-use nom::AsChar;
 use nom::HexDisplay;
-use nom::IResult;
-use nom::Parser;
-use nom::branch::alt;
-use nom::bytes::tag_no_case;
-use nom::bytes::take_while1;
-use nom::character::complete::alphanumeric1;
-use nom::character::complete::multispace0;
-use nom::character::streaming::alpha1;
-use nom::character::streaming::alphanumeric0;
-use nom::character::streaming::multispace1;
-use nom::combinator::opt;
-use nom::combinator::recognize;
-use nom::error::Error;
-use nom::error::ParseError;
-use nom::error::context;
-use nom::multi::many0;
-use nom::multi::many0_count;
-use nom::multi::many1;
-use nom::multi::separated_list0;
-use nom::multi::separated_list1;
-use nom::sequence;
-use nom::sequence::delimited;
-use nom::sequence::preceded;
-use nom::sequence::separated_pair;
-use nom::sequence::terminated;
-use nom_language::error::VerboseError;
 use nom_language::error::convert_error;
 use std::fs::File;
-use std::io::prelude::*;
-use std::num::NonZeroU64;
 use std::ops::{Add, Index};
 use std::os::unix::fs::FileExt;
+use std::range::Range;
+
+use crate::Value::Boolean;
+use crate::parser::{AstSQL, TableLayout};
+use crate::parser::{SQLExpr, parse_sql_create_table};
+use crate::parser::{parse_sql_expr, parse_sql_select};
 
 #[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
 enum PageType {
@@ -92,14 +71,15 @@ impl Page {
             &self[self.header.cell_pointer_array_ptr..],
             self.header.number_of_cells,
         );
+
         let mut cells = vec![];
         for offset in ptrs.iter() {
             let (payload_size, read_bytes) = self.read_varint(*offset);
             let rowid_offset = offset + read_bytes;
-            let (_rowid, read_bytes_after_rowid) = self.read_varint(rowid_offset);
+            let (rowid, read_bytes_after_rowid) = self.read_varint(rowid_offset);
+
             let usable_page_size =
                 self.db_header.page_size - self.db_header.reserved_space_in_pages as u16;
-
             let mut bytes_not_overflown = payload_size.0 as u16;
             //this is the entire magic described in the docs - idk what this means yet.
             let x = usable_page_size - 35;
@@ -111,8 +91,10 @@ impl Page {
             if bytes_not_overflown != payload_size.0 as u16 {
                 panic!("Page cell overflows - unsupported");
             }
+
             let payload_begin = rowid_offset + read_bytes_after_rowid;
             let (header_size_in_bytes, header_size_bytes_read) = self.read_varint(payload_begin);
+
             let mut current_record_column_type = payload_begin + header_size_bytes_read;
 
             let mut cell_types = vec![];
@@ -147,6 +129,7 @@ impl Page {
                 amount_stored_inline: payload_size.0 as u16,
                 overflows: false,
                 values: cell_values,
+                rowid,
             });
         }
         ParsedPage {
@@ -169,13 +152,16 @@ impl CellValuePointer {
     }
 }
 
+#[derive(Debug, Clone)]
 struct Cell {
     offset: PageOffset,
     overflows: bool,
     amount_stored_inline: u16,
     values: Vec<CellValuePointer>,
+    rowid: Varint,
 }
 
+#[derive(Debug, Clone)]
 struct ParsedPage {
     header: PageHeader,
     db_header: DbHeader,
@@ -220,6 +206,7 @@ struct Pointer(u32);
 
 #[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
 struct PageHeader {
+    page_number: u32,
     page_type: PageType,
     first_freeblock: FirstFreeblockOffset,
     number_of_cells: NumberOfCells,
@@ -231,9 +218,10 @@ struct PageHeader {
 
 impl PageHeader {
     //Returns an offset to the start of the cell pointer array
-    pub fn new(page: &[u8], contains_db_header: bool) -> PageHeader {
+    pub fn new(page: &[u8], contains_db_header: bool, page_num: u32) -> PageHeader {
         let page_type = PageType::new(page[0]);
         PageHeader {
+            page_number: page_num,
             page_type: page_type,
             first_freeblock: FirstFreeblockOffset(u16::from_be_bytes([page[1], page[2]])),
             number_of_cells: NumberOfCells(u16::from_be_bytes([page[3], page[4]])),
@@ -360,8 +348,8 @@ enum CellType {
     BooleanFalse,
     BooleanTrue,
     Reserved,
-    Blob(usize),
-    String(usize),
+    Blob(u32),
+    String(u32),
 }
 
 impl CellType {
@@ -378,8 +366,8 @@ impl CellType {
             8 => CellType::BooleanFalse,
             9 => CellType::BooleanTrue,
             10 | 11 => CellType::Reserved,
-            n if n % 2 == 0 => CellType::Blob((n as usize - 12) / 2 as usize),
-            n if n % 2 != 0 => CellType::String((n as usize - 13) / 2 as usize),
+            n if n % 2 == 0 => CellType::Blob((n as u32 - 12) / 2 as u32),
+            n if n % 2 != 0 => CellType::String((n as u32 - 13) / 2 as u32),
             _ => unreachable!(),
         }
     }
@@ -439,18 +427,18 @@ impl CellType {
             CellType::BooleanTrue => (CellValue::Boolean(true), BytesRead(0)),
             CellType::Reserved => unimplemented!(),
             CellType::Blob(size) => (
-                CellValue::Blob(page_at[0..*size].to_vec()),
+                CellValue::Blob(page_at[0..*size as usize].to_vec()),
                 BytesRead(*size as u16),
             ),
             CellType::String(size) => (
-                CellValue::String(String::from_utf8(page_at[0..*size].to_vec()).unwrap()),
+                CellValue::String(String::from_utf8(page_at[0..*size as usize].to_vec()).unwrap()),
                 BytesRead(*size as u16),
             ),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialOrd, PartialEq)]
+#[derive(Debug, Clone)]
 enum CellValue {
     Null,
     Int(i64),
@@ -462,31 +450,185 @@ enum CellValue {
     String(String),
 }
 
+impl Eq for CellValue {}
+impl PartialEq for CellValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+impl PartialOrd for CellValue {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CellValue {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match self {
+            CellValue::Null => match other {
+                CellValue::Null => std::cmp::Ordering::Equal,
+                _ => std::cmp::Ordering::Less,
+            },
+            CellValue::Int(i) => match other {
+                CellValue::Null => std::cmp::Ordering::Greater,
+                CellValue::Int(o) => i.cmp(o),
+                CellValue::Float64(o) => compare_floats(*i as f64, *o),
+                CellValue::Boolean(b) => (*i).cmp(&(*b as i64)),
+                CellValue::Blob(_) => std::cmp::Ordering::Less,
+                CellValue::String(_) => std::cmp::Ordering::Less,
+            },
+            CellValue::Float64(f) => match other {
+                CellValue::Null => std::cmp::Ordering::Greater,
+                CellValue::Int(o) => compare_floats(*f, *o as f64),
+                CellValue::Float64(o) => compare_floats(*f, *o),
+                CellValue::Boolean(b) => compare_floats(*f, *b as i64 as f64),
+                CellValue::Blob(_) => std::cmp::Ordering::Less,
+                CellValue::String(_) => std::cmp::Ordering::Less,
+            },
+            CellValue::Boolean(b) => match other {
+                CellValue::Null => std::cmp::Ordering::Greater,
+                CellValue::Int(o) => (*b as i64).cmp(o),
+                CellValue::Float64(o) => compare_floats(*b as i64 as f64, *o),
+                CellValue::Boolean(o) => b.cmp(o),
+                CellValue::Blob(_) => std::cmp::Ordering::Less,
+                CellValue::String(_) => std::cmp::Ordering::Less,
+            },
+            CellValue::Blob(i) => match other {
+                CellValue::Null => std::cmp::Ordering::Greater,
+                CellValue::Int(_) => std::cmp::Ordering::Greater,
+                CellValue::Float64(_) => std::cmp::Ordering::Greater,
+                CellValue::Boolean(_) => std::cmp::Ordering::Greater,
+                CellValue::Blob(o) => i.cmp(o),
+                CellValue::String(_) => std::cmp::Ordering::Less,
+            },
+            CellValue::String(i) => match other {
+                CellValue::Null => std::cmp::Ordering::Greater,
+                CellValue::Int(_) => std::cmp::Ordering::Greater,
+                CellValue::Float64(_) => std::cmp::Ordering::Greater,
+                CellValue::Boolean(_) => std::cmp::Ordering::Greater,
+                CellValue::Blob(_) => std::cmp::Ordering::Greater,
+                CellValue::String(o) => i.cmp(o),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Value {
+    Null,
+    Int(i64),
+    Float64(f64),
+    Boolean(bool),
+    Blob(Vec<u8>),
+    String(std::rc::Rc<str>),
+}
+
+impl Eq for Value {}
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+impl PartialOrd for Value {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Value {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match self {
+            Value::Null => match other {
+                Value::Null => std::cmp::Ordering::Equal,
+                _ => std::cmp::Ordering::Less,
+            },
+            Value::Int(i) => match other {
+                Value::Null => std::cmp::Ordering::Greater,
+                Value::Int(o) => i.cmp(o),
+                Value::Float64(o) => compare_floats(*i as f64, *o),
+                Value::Boolean(b) => (*i).cmp(&(*b as i64)),
+                Value::Blob(_) => std::cmp::Ordering::Less,
+                Value::String(_) => std::cmp::Ordering::Less,
+            },
+            Value::Float64(f) => match other {
+                Value::Null => std::cmp::Ordering::Greater,
+                Value::Int(o) => compare_floats(*f, *o as f64),
+                Value::Float64(o) => compare_floats(*f, *o),
+                Value::Boolean(b) => compare_floats(*f, *b as i64 as f64),
+                Value::Blob(_) => std::cmp::Ordering::Less,
+                Value::String(_) => std::cmp::Ordering::Less,
+            },
+            Value::Boolean(b) => match other {
+                Value::Null => std::cmp::Ordering::Greater,
+                Value::Int(o) => (*b as i64).cmp(o),
+                Value::Float64(o) => compare_floats(*b as i64 as f64, *o),
+                Value::Boolean(o) => b.cmp(o),
+                Value::Blob(_) => std::cmp::Ordering::Less,
+                Value::String(_) => std::cmp::Ordering::Less,
+            },
+            Value::Blob(i) => match other {
+                Value::Null => std::cmp::Ordering::Greater,
+                Value::Int(_) => std::cmp::Ordering::Greater,
+                Value::Float64(_) => std::cmp::Ordering::Greater,
+                Value::Boolean(_) => std::cmp::Ordering::Greater,
+                Value::Blob(o) => i.cmp(o),
+                Value::String(_) => std::cmp::Ordering::Less,
+            },
+            Value::String(i) => match other {
+                Value::Null => std::cmp::Ordering::Greater,
+                Value::Int(_) => std::cmp::Ordering::Greater,
+                Value::Float64(_) => std::cmp::Ordering::Greater,
+                Value::Boolean(_) => std::cmp::Ordering::Greater,
+                Value::Blob(_) => std::cmp::Ordering::Greater,
+                Value::String(o) => i.cmp(o),
+            },
+        }
+    }
+}
+
+fn compare_floats(i: f64, o: f64) -> std::cmp::Ordering {
+    let partial = i.partial_cmp(&o);
+    match partial {
+        Some(p) => p,
+        None => {
+            // Yeah....
+            if i > o {
+                std::cmp::Ordering::Greater
+            } else if i < o {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DbHeader {
     page_size: u16,
     reserved_space_in_pages: u8,
 }
 
+#[derive(Debug, Clone)]
 struct TableSchema {
     name: String,
     rootpage: u32,
-    sql_create_table: String,
+    layout: TableLayout,
 }
 
 impl TableSchema {
-    fn read(&self, file: &File, db_header: DbHeader) -> Page {
+    fn first_page(&self, file: &File, db_header: DbHeader) -> Page {
         let mut bytes = vec![0; db_header.page_size as usize];
         file.read_exact_at(
             &mut bytes,
             (self.rootpage as u64 - 1) * db_header.page_size as u64,
         )
         .unwrap();
-        let table_header = PageHeader::new(&bytes, false);
+        let table_header = PageHeader::new(&bytes, false, self.rootpage);
         Page::new(table_header, db_header, bytes)
     }
 }
 
+#[derive(Debug, Clone)]
 struct DatabaseSchemas {
     tables: Vec<TableSchema>,
 }
@@ -509,64 +651,216 @@ impl DatabaseSchemas {
             let (CellValue::String(sql), _) = cell.values[4].read(&page) else {
                 panic!("SQL not found")
             };
+            let parsed_create_table = parse_sql_create_table(&sql);
+            let (remaining, table_layout) = match parsed_create_table {
+                Ok(r) => r,
+                Err(e) => match e {
+                    nom::Err::Incomplete(needed) => panic!("Needed: {needed:?}"),
+                    nom::Err::Error(e) | nom::Err::Failure(e) => {
+                        let err_dbg = format!("{e:?}");
+                        let human_readable = convert_error(sql.as_str(), e);
+                        panic!("Failed to parse sql statement!\n{human_readable}\n{err_dbg}");
+                    }
+                },
+            };
+            assert_eq!(remaining, "");
             schemas.tables.push(TableSchema {
                 name: table_name,
                 rootpage: rootpage as u32,
-                sql_create_table: sql,
+                layout: table_layout,
             });
         }
         schemas
     }
 }
 
-#[derive(Eq, PartialEq, Debug, Clone)]
-enum AstSQL {
-    Select { fields: Vec<String>, from: String },
+struct Cursor {
+    page_number: u32,
+    cell_number: u16,
 }
 
-#[derive(Eq, PartialEq, Debug, Clone)]
-struct AstTableField {
-    name: String,
-    field_type: String,
-    is_pk: bool,
-    is_autoincrement: bool,
-    is_not_null: bool,
+struct QueryRunner<'db_file> {
+    cursor: Cursor,
+    file: &'db_file File,
+    db_schema: DatabaseSchemas,
+    db_header: DbHeader,
+    current_page: Option<(Page, ParsedPage)>,
 }
 
-#[derive(Eq, PartialEq, Debug, Clone)]
-struct AstCreateTable {
-    table_name: String,
-    fields: Vec<AstTableField>,
+struct QueryResult {
+    column_names: Vec<String>,
+    column_types: Vec<CellType>,
+    records: Vec<Vec<Value>>,
 }
 
-pub use nom::bytes::complete::tag;
-use nom::combinator::value;
+impl<'db_file> QueryRunner<'db_file> {
+    fn new(
+        file: &'db_file File,
+        db_schema: DatabaseSchemas,
+        db_header: DbHeader,
+    ) -> QueryRunner<'db_file> {
+        QueryRunner {
+            cursor: Cursor {
+                page_number: 0,
+                cell_number: 0,
+            },
+            file,
+            db_schema,
+            db_header,
+            current_page: None,
+        }
+    }
 
-fn parse_sql_select(input: &str) -> IResult<&str, AstSQL> {
-    let field = preceded(multispace0, alt((tag_no_case("count(*)"), alphanumeric1)));
+    fn run(&mut self, sql: AstSQL) -> QueryResult {
+        let AstSQL::Select {
+            fields,
+            from,
+            where_expr,
+        } = sql;
+        let table_schema = self
+            .db_schema
+            .tables
+            .iter()
+            .find(|x| x.name == from)
+            .unwrap();
+        self.cursor = Cursor {
+            page_number: table_schema.rootpage,
+            cell_number: 0,
+        };
+        let where_expr: Run = match where_expr {
+            Some(sql_expr) => QueryPlanner::compile_expr(&self.db_schema, &from, &sql_expr),
+            None => Box::new(|_| Boolean(true)),
+        };
+        let result_columns: Vec<_> = fields.clone();
 
-    let fields_parser = separated_list1(tag(","), field);
+        let current_page = table_schema.first_page(self.file, self.db_header);
+        let current_parsed_page = current_page.parse_page();
+        //self.current_page = Some((table_page, current));
+        self.current_page = Some((current_page, current_parsed_page));
+        let Some((_, ref_current_parsed_page)) = &self.current_page else {
+            unreachable!()
+        };
 
-    preceded(
-        (multispace0, tag("select")),
-        separated_pair(
-            fields_parser,
-            (multispace1, tag("from"), multispace1),
-            alphanumeric1,
-        ),
-    )
-    .map(|(fields, table)| AstSQL::Select {
-        fields: fields.into_iter().map(|x: &str| x.to_string()).collect(),
-        from: table.to_string(),
-    })
-    .parse(input)
+        let mut records = vec![];
+
+        let mut column_types = vec![];
+
+        let fields_as_exprs_compiled = result_columns
+            .iter()
+            .map(|f| {
+                QueryPlanner::compile_expr(&self.db_schema, &from, &SQLExpr::Identifier(f.clone()))
+            })
+            .collect::<Vec<_>>();
+
+        loop {
+            for cell in ref_current_parsed_page.cells.iter() {
+                let mut record = vec![];
+                //@TODO this is incorrect, if 0 results it does not return schema
+                if column_types.is_empty() {
+                    column_types = cell.values.iter().map(|v| v.cell_type).collect();
+                }
+                let Boolean(true) = where_expr(self) else {
+                    self.cursor.cell_number += 1;
+                    continue;
+                };
+                for expr in fields_as_exprs_compiled.iter() {
+                    record.push(expr(self))
+                }
+                records.push(record);
+                self.cursor.cell_number += 1;
+            }
+            //todo
+            break;
+        }
+        QueryResult {
+            column_names: result_columns,
+            column_types: column_types,
+            records: records,
+        }
+    }
+
+    fn get_current_cell(&self) -> &Cell {
+        let Some((_, parsed)) = &self.current_page else {
+            panic!("No query running to get data");
+        };
+        &parsed.cells[self.cursor.cell_number as usize]
+    }
+    fn get_data_at_current_row(&self, index: usize) -> CellValuePointer {
+        let Some((_, parsed)) = &self.current_page else {
+            panic!("No query running to get data");
+        };
+        parsed.cells[self.cursor.cell_number as usize].values[index]
+    }
+
+    fn get_current_page(&self) -> &Page {
+        let Some((page, _)) = &self.current_page else {
+            panic!("No query running to get data");
+        };
+        return page;
+    }
 }
 
-pub fn ws<'a, O, E: ParseError<&'a str>, F>(inner: F) -> impl Parser<&'a str, Output = O, Error = E>
-where
-    F: Parser<&'a str, Output = O, Error = E>,
-{
-    delimited(multispace0, inner, multispace0)
+type Run = Box<dyn Fn(&QueryRunner) -> Value>;
+
+struct QueryPlanner;
+impl QueryPlanner {
+    fn compile_expr(db_schema: &DatabaseSchemas, table_name: &str, sql_expr: &SQLExpr) -> Run {
+        match sql_expr {
+            SQLExpr::StringLiteral(l) => {
+                let cloned: std::rc::Rc<str> = std::rc::Rc::from(l.as_str());
+                return Box::new(move |_| Value::String(cloned.clone()));
+            }
+            SQLExpr::IntegerLiteral(l) => {
+                let copied = *l;
+                return Box::new(move |_| Value::Int(copied));
+            }
+            SQLExpr::BooleanLiteral(l) => {
+                let copied = *l;
+                return Box::new(move |_| Value::Boolean(copied));
+            }
+            SQLExpr::Identifier(id) => {
+                let table = db_schema
+                    .tables
+                    .iter()
+                    .find(|t| t.name == table_name)
+                    .expect("table not found");
+                let index_of_field = table
+                    .layout
+                    .fields
+                    .iter()
+                    .position(|f| &f.name == id)
+                    .expect("field not found");
+
+                let field = &table.layout.fields[index_of_field];
+                if field.is_pk && field.field_type.eq_ignore_ascii_case("integer") {
+                    return Box::new(|qr| Value::Int(qr.get_current_cell().rowid.0));
+                }
+                return Box::new(move |qr| {
+                    let col: CellValuePointer = qr.get_data_at_current_row(index_of_field);
+
+                    let (col, _) = col.read(qr.get_current_page());
+                    match col {
+                        CellValue::Null => Value::Null,
+                        CellValue::Int(i) => Value::Int(i),
+                        CellValue::Float64(f) => Value::Float64(f),
+                        CellValue::Boolean(b) => Value::Boolean(b),
+                        CellValue::Blob(items) => Value::Blob(items),
+                        CellValue::String(s) => Value::String(std::rc::Rc::from(s)),
+                    }
+                });
+            }
+            SQLExpr::Equals(lhs, rhs) => {
+                let compiled_lhs = QueryPlanner::compile_expr(db_schema, table_name, lhs);
+                let compiled_rhs = QueryPlanner::compile_expr(db_schema, table_name, rhs);
+                return Box::new(move |r| {
+                    let lhs = compiled_lhs(r);
+                    let rhs = compiled_rhs(r);
+
+                    Value::Boolean(lhs == rhs)
+                });
+            }
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -601,11 +895,14 @@ fn main() -> Result<()> {
 
     let mut first_page = vec![0; page_size as usize];
     file.read_exact_at(&mut first_page, 0)?;
-    let first_page_header = PageHeader::new(&first_page[100..], true);
+    let first_page_header = PageHeader::new(&first_page[100..], true, 0);
 
     if first_page_header.page_type != PageType::LeafTableBTree {
         panic!("Unsupported page type");
     }
+
+    let schemas = DatabaseSchemas::read(&Page::new(first_page_header, db_header, first_page));
+
     // Parse command and act accordingly
     let command = &args[2];
     match command.as_str() {
@@ -616,77 +913,49 @@ fn main() -> Result<()> {
             println!("number of tables: {}", first_page_header.number_of_cells.0);
         }
         ".tables" => {
-            let page = Page::new(first_page_header, db_header, first_page);
-            let parsed = page.parse_page();
-            for cell in parsed.cells.iter() {
-                let table_name_val = &cell.values[1];
-
-                let (CellValue::String(table_name), _) = table_name_val.read(&page) else {
-                    panic!("Unexpected read while trying to fetch tables")
-                };
-                println!("{}", table_name)
+            for table in schemas.tables.iter() {
+                let table_name_val = &table.name;
+                println!("{}", table_name_val)
             }
         }
         query => {
             let (_, parsed_sql) = parse_sql_select(query).unwrap();
-            let AstSQL::Select { fields, from } = parsed_sql;
-            let page = Page::new(first_page_header, db_header, first_page);
-            let schemas = DatabaseSchemas::read(&page);
+            let AstSQL::Select {
+                fields,
+                from,
+                where_expr,
+            } = parsed_sql.clone();
             let table_schema = schemas.tables.iter().find(|x| x.name == from).unwrap();
 
-            if fields.len() == 1 && fields[0] == "count(*)" {
-                let table_page = table_schema.read(&file, db_header);
+            if fields.len() == 1 && fields[0] == "count(*)" && where_expr.is_none() {
+                //@TODO fix: Only returns size of first page
+                let table_page = table_schema.first_page(&file, db_header);
                 println!("{}", table_page.header.number_of_cells.0);
             } else {
-                let parsed_create_table = parse_sql_create_table(&table_schema.sql_create_table);
-                let (_, table_layout) = match parsed_create_table {
-                    Ok(r) => r,
-                    Err(e) => match e {
-                        nom::Err::Incomplete(needed) => panic!("Needed: {needed:?}"),
-                        nom::Err::Error(e) | nom::Err::Failure(e) => {
-                            let err_dbg = format!("{e:?}");
-                            let human_readable =
-                                convert_error(table_schema.sql_create_table.as_str(), e);
-                            panic!("Failed to parse sql statement!\n{human_readable}\n{err_dbg}");
-                        }
-                    },
-                };
+                if fields[0] == "count(*)" {
+                    panic!("count only supported without where and by itself")
+                }
 
-                let mut result: Vec<Vec<String>> = vec![];
-                let indices_on_records: Vec<_> = fields
-                    .iter()
-                    .map(|f| {
-                        let pos = table_layout.fields.iter().position(|layout_field| {
-                            layout_field.name.to_lowercase() == f.to_lowercase()
-                        });
-                        match pos {
-                            Some(i) => i,
-                            None => {
-                                panic!("Field not found: {}", f)
-                            }
-                        }
-                    })
-                    .collect();
+                let mut query_runner = QueryRunner::new(&file, schemas, db_header);
 
-                let table_page = table_schema.read(&file, db_header);
-                let parsed = table_page.parse_page();
-                for cell in parsed.cells.iter() {
+                let result = query_runner.run(parsed_sql);
+                let mut to_print = vec![];
+                for row in result.records.iter() {
                     let mut string_reps = vec![];
-                    let cell_values = indices_on_records.iter().map(|i| cell.values[*i]);
-                    for cell_value in cell_values {
-                        let (value, _) = cell_value.read(&table_page);
-                        string_reps.push(match value {
-                            CellValue::Null => "<NULL>".to_string(),
-                            CellValue::Int(i) => i.to_string(),
-                            CellValue::Float64(f) => f.to_string(),
-                            CellValue::Boolean(b) => b.to_string(),
-                            CellValue::Blob(items) => items.to_hex(64),
-                            CellValue::String(s) => s,
+
+                    for cell_value in row {
+                        string_reps.push(match cell_value {
+                            Value::Null => "<NULL>".to_string(),
+                            Value::Int(i) => i.to_string(),
+                            Value::Float64(f) => f.to_string(),
+                            Value::Boolean(b) => b.to_string(),
+                            Value::Blob(items) => items.to_hex(64),
+                            Value::String(s) => s.to_string(),
                         })
                     }
-                    result.push(string_reps);
+                    to_print.push(string_reps);
                 }
-                for r in result {
+                for r in to_print {
                     println!("{}", r.join("|"))
                 }
             }
@@ -697,292 +966,9 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn parse_sql_create_table(input: &str) -> IResult<&str, AstCreateTable, VerboseError<&str>> {
-    fn identifier(input: &str) -> IResult<&str, &str, VerboseError<&str>> {
-        recognize((
-            alt((alpha1, tag("_"))),
-            many0(alt((alphanumeric1, tag("_")))),
-        ))
-        .parse(input)
-    }
-
-    let create_table_prefix = (tag_no_case("create"), multispace1, tag_no_case("table"));
-    let create_table = ws(create_table_prefix);
-
-    let create_table_with_name = context("table name", preceded(create_table, identifier));
-
-    let field = (
-        context("field name", preceded(multispace0, identifier)),
-        context("field type", opt(preceded(multispace1, identifier))),
-        context(
-            "field primary key",
-            opt(preceded(
-                multispace1,
-                value(
-                    (),
-                    (tag_no_case("primary"), multispace1, tag_no_case("key")),
-                ),
-            )),
-        ),
-        context(
-            "field autoincrement",
-            opt(value(
-                (),
-                preceded(multispace1, tag_no_case("autoincrement")),
-            )),
-        ),
-        context(
-            "field not null",
-            opt(preceded(
-                multispace1,
-                alt((
-                    value(true, (tag_no_case("not"), multispace1, tag_no_case("null"))),
-                    value(false, tag_no_case("null")),
-                )),
-            )),
-        ),
-    );
-
-    let table_parse = separated_pair(
-        create_table_with_name,
-        (multispace0, tag("("), multispace0),
-        context("table fields", separated_list0(ws(tag(",")), field)),
-    );
-
-    let end_parse = terminated(table_parse, (multispace0, tag(")"), multispace0));
-
-    end_parse
-        .map(|(table_name, table)| AstCreateTable {
-            table_name: table_name.to_string(),
-            fields: table
-                .iter()
-                .map(|(field, ty, pk, autoinc, nullability)| AstTableField {
-                    name: field.to_string(),
-                    field_type: ty.unwrap_or("BLOB").to_string(),
-                    is_pk: pk.is_some(),
-                    is_autoincrement: autoinc.is_some(),
-                    is_not_null: nullability.to_owned().unwrap_or(false),
-                })
-                .collect(),
-        })
-        .parse(input)
-}
-
 #[cfg(test)]
 mod test {
-    use nom_language::error::convert_error;
-
-    use crate::{
-        AstCreateTable, AstSQL, AstTableField, PageOffset, Varint, parse_sql_create_table,
-        parse_sql_select,
-    };
-
-    #[test]
-    fn test_sql_parse_create_table_oranges() {
-        let input = "CREATE TABLE oranges (
-	id integer primary key autoincrement,
-	name text,
-	description text
-)";
-        let result = parse_sql_create_table(input);
-
-        match result {
-            Ok((leftover_input, output)) => {
-                assert_eq!(leftover_input, "");
-                assert_eq!(
-                    output,
-                    AstCreateTable {
-                        table_name: "oranges".to_string(),
-                        fields: vec![
-                            AstTableField {
-                                name: "id".to_string(),
-                                field_type: "integer".to_string(),
-                                is_pk: true,
-                                is_autoincrement: true,
-                                is_not_null: false
-                            },
-                            AstTableField {
-                                name: "name".to_string(),
-                                field_type: "text".to_string(),
-                                is_pk: false,
-                                is_autoincrement: false,
-                                is_not_null: false
-                            },
-                            AstTableField {
-                                name: "description".to_string(),
-                                field_type: "text".to_string(),
-                                is_pk: false,
-                                is_autoincrement: false,
-                                is_not_null: false
-                            }
-                        ]
-                    }
-                )
-            }
-            Err(e) => match e {
-                nom::Err::Incomplete(needed) => println!("Needed: {needed:?}"),
-                nom::Err::Error(e) | nom::Err::Failure(e) => {
-                    let err_dbg = format!("{e:?}");
-                    let human_readable = convert_error(input, e);
-                    panic!("Failed!\n{human_readable}\n{err_dbg}")
-                }
-            },
-        }
-    }
-
-    #[test]
-    fn test_sql_parse_create_table_apples() {
-        let input = "CREATE TABLE apples(
-	id integer primary key autoincrement,
-	name text,
-	color text)";
-        let result = parse_sql_create_table(input);
-
-        match result {
-            Ok((leftover_input, output)) => {
-                assert_eq!(leftover_input, "");
-                assert_eq!(
-                    output,
-                    AstCreateTable {
-                        table_name: "apples".to_string(),
-                        fields: vec![
-                            AstTableField {
-                                name: "id".to_string(),
-                                field_type: "integer".to_string(),
-                                is_pk: true,
-                                is_autoincrement: true,
-                                is_not_null: false
-                            },
-                            AstTableField {
-                                name: "name".to_string(),
-                                field_type: "text".to_string(),
-                                is_pk: false,
-                                is_autoincrement: false,
-                                is_not_null: false
-                            },
-                            AstTableField {
-                                name: "color".to_string(),
-                                field_type: "text".to_string(),
-                                is_pk: false,
-                                is_autoincrement: false,
-                                is_not_null: false
-                            }
-                        ]
-                    }
-                )
-            }
-            Err(e) => match e {
-                nom::Err::Incomplete(needed) => println!("Needed: {needed:?}"),
-                nom::Err::Error(e) | nom::Err::Failure(e) => {
-                    let err_dbg = format!("{e:?}");
-                    let human_readable = convert_error(input, e);
-                    panic!("Failed!\n{human_readable}\n{err_dbg}")
-                }
-            },
-        }
-    }
-
-    #[test]
-    fn test_sql_parse_create_table_one_field_only_inline() {
-        let input = "CREATE TABLE apples(id integer primary key autoincrement)";
-        let result = parse_sql_create_table(input);
-
-        match result {
-            Ok((leftover_input, output)) => {
-                assert_eq!(leftover_input, "");
-                assert_eq!(
-                    output,
-                    AstCreateTable {
-                        table_name: "apples".to_string(),
-                        fields: vec![AstTableField {
-                            name: "id".to_string(),
-                            field_type: "integer".to_string(),
-                            is_pk: true,
-                            is_autoincrement: true,
-                            is_not_null: false
-                        }]
-                    }
-                )
-            }
-            Err(e) => match e {
-                nom::Err::Incomplete(needed) => println!("Needed: {needed:?}"),
-                nom::Err::Error(e) | nom::Err::Failure(e) => {
-                    let err_dbg = format!("{e:?}");
-                    let human_readable = convert_error(input, e);
-                    panic!("Failed!\n{human_readable}\n{err_dbg}")
-                }
-            },
-        }
-    }
-
-    #[test]
-    fn test_sql_parse_create_table_no_fields() {
-        let input = "CREATE TABLE apples()";
-        let result = parse_sql_create_table(input);
-
-        match result {
-            Ok((leftover_input, output)) => {
-                assert_eq!(leftover_input, "");
-                assert_eq!(
-                    output,
-                    AstCreateTable {
-                        table_name: "apples".to_string(),
-                        fields: vec![]
-                    }
-                )
-            }
-            Err(e) => match e {
-                nom::Err::Incomplete(needed) => println!("Needed: {needed:?}"),
-                nom::Err::Error(e) | nom::Err::Failure(e) => {
-                    let err_dbg = format!("{e:?}");
-                    let human_readable = convert_error(input, e);
-                    panic!("Failed!\n{human_readable}\n{err_dbg}")
-                }
-            },
-        }
-    }
-
-    #[test]
-    fn test_sql_parse_create_table_no_field_types() {
-        let input = "CREATE TABLE sqlite_sequence(name,seq)";
-        let result = parse_sql_create_table(input);
-
-        match result {
-            Ok((leftover_input, output)) => {
-                assert_eq!(leftover_input, "");
-                assert_eq!(
-                    output,
-                    AstCreateTable {
-                        table_name: "sqlite_sequence".to_string(),
-                        fields: vec![
-                            AstTableField {
-                                name: "name".to_string(),
-                                field_type: "BLOB".to_string(),
-                                is_pk: false,
-                                is_autoincrement: false,
-                                is_not_null: false
-                            },
-                            AstTableField {
-                                name: "seq".to_string(),
-                                field_type: "BLOB".to_string(),
-                                is_pk: false,
-                                is_autoincrement: false,
-                                is_not_null: false
-                            }
-                        ]
-                    }
-                )
-            }
-            Err(e) => match e {
-                nom::Err::Incomplete(needed) => println!("Needed: {needed:?}"),
-                nom::Err::Error(e) | nom::Err::Failure(e) => {
-                    let err_dbg = format!("{e:?}");
-                    let human_readable = convert_error(input, e);
-                    panic!("Failed!\n{human_readable}\n{err_dbg}")
-                }
-            },
-        }
-    }
+    use crate::{PageOffset, Varint};
 
     #[test]
     fn test_2bytes_varint() {
@@ -1005,13 +991,7 @@ mod test {
         assert_eq!(target, result.0);
         assert_eq!(bytes.len(), bytes_read.0 as usize)
     }
-    /**
-     * 0b10000001
-     * 0b00000001
-     * acc = 0
-     * acc << 7 = 0
-     *
-     */
+
     #[test]
     fn test_0xff_varint() {
         let target: i64 = 0b11111111;
@@ -1182,32 +1162,5 @@ mod test {
         println!("target: {:64b}", target);
         assert_eq!(target, result.0);
         assert_eq!(bytes.len(), bytes_read.0 as usize)
-    }
-
-    #[test]
-    fn test_sql_parsing() {
-        let (leftover_input, output) = parse_sql_select("select field from table").unwrap();
-        assert_eq!(leftover_input, "");
-        assert_eq!(
-            output,
-            AstSQL::Select {
-                fields: vec!["field".to_string()],
-                from: "table".to_string()
-            }
-        )
-    }
-
-    #[test]
-    fn test_sql_parsing_many_fields() {
-        let (leftover_input, output) =
-            parse_sql_select("select field1, field2 from table").unwrap();
-        assert_eq!(leftover_input, "");
-        assert_eq!(
-            output,
-            AstSQL::Select {
-                fields: vec!["field1".to_string(), "field2".to_string()],
-                from: "table".to_string()
-            }
-        )
     }
 }
