@@ -14,6 +14,7 @@ use nom::character::complete::alphanumeric1;
 use nom::character::complete::digit1;
 use nom::character::complete::multispace0;
 use nom::character::complete::multispace1;
+use nom::character::complete::space1;
 use nom::combinator::opt;
 use nom::combinator::recognize;
 use nom::combinator::value;
@@ -61,7 +62,7 @@ fn identifier(input: &str) -> IResult<&str, &str, VerboseError<&str>> {
             tag("\""),
             recognize((
                 alt((alpha1, tag("_"))),
-                many0(alt((alphanumeric1, tag("_")))),
+                many0(alt((alphanumeric1, tag("_"), space1))),
             )),
             tag("\""),
         ),
@@ -239,8 +240,8 @@ mod test {
     use nom_language::error::convert_error;
 
     use crate::parser::{
-        AstSQL, FieldDefinition, SQLExpr, TableLayout, parse_sql_create_table, parse_sql_expr,
-        parse_sql_select, unwrap_or_print_error,
+        AstSQL, FieldDefinition, SQLExpr, TableLayout, identifier, parse_sql_create_table,
+        parse_sql_expr, parse_sql_select, unwrap_or_print_error,
     };
 
     #[test]
@@ -541,5 +542,51 @@ mod test {
                 ]
             }
         );
+    }
+
+    #[test]
+    fn test_sql_parse_create_table_companies() {
+        let input = "CREATE TABLE companies
+        (
+	id integer primary key autoincrement
+        , name text, \"size range\" text)";
+        let result = parse_sql_create_table(input);
+
+        assert_eq!(
+            unwrap_or_print_error(input, result),
+            TableLayout {
+                table_name: "companies".to_string(),
+                fields: vec![
+                    FieldDefinition {
+                        name: "id".to_string(),
+                        field_type: "integer".to_string(),
+                        is_pk: true,
+                        is_autoincrement: true,
+                        is_not_null: false
+                    },
+                    FieldDefinition {
+                        name: "name".to_string(),
+                        field_type: "text".to_string(),
+                        is_pk: false,
+                        is_autoincrement: false,
+                        is_not_null: false
+                    },
+                    FieldDefinition {
+                        name: "size range".to_string(),
+                        field_type: "text".to_string(),
+                        is_pk: false,
+                        is_autoincrement: false,
+                        is_not_null: false
+                    }
+                ]
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_quoted_identifier_with_space() {
+        let input = "\"size range\"";
+        let result = identifier(input);
+        assert_eq!(unwrap_or_print_error(input, result), "size range");
     }
 }
