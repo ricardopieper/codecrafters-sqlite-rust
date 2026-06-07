@@ -11,7 +11,7 @@ use std::os::unix::fs::FileExt;
 use std::slice::IterMut;
 
 use crate::Value::Boolean;
-use crate::parser::{AstSQL, TableLayout};
+use crate::parser::{AstSQL, TableLayout, unwrap_or_print_error};
 use crate::parser::{SQLExpr, parse_sql_create_table};
 use crate::parser::{parse_sql_expr, parse_sql_select};
 
@@ -1099,7 +1099,8 @@ fn main() -> Result<()> {
             }
         }
         query => {
-            let (_, parsed_sql) = parse_sql_select(query).unwrap();
+            let parse_result = parse_sql_select(query);
+            let parsed_sql = unwrap_or_print_error(query, parse_result);
             let AstSQL::Select {
                 fields,
                 from,

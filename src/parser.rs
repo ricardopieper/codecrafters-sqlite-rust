@@ -75,10 +75,10 @@ pub fn parse_sql_select(input: &str) -> IResult<&str, AstSQL, VerboseError<&str>
     let fields_parser = separated_list1(tag(","), field);
 
     preceded(
-        (multispace0, tag("select")),
+        (multispace0, tag_no_case("select")),
         separated_pair(
             fields_parser,
-            (multispace1, tag("from"), multispace1),
+            (multispace1, tag_no_case("from"), multispace1),
             identifier,
         ),
     )
@@ -182,6 +182,26 @@ pub fn value_expr<'a>(input: &str) -> IResult<&str, SQLExpr, VerboseError<&str>>
     return values.parse(input);
 }
 
+pub fn unwrap_or_print_error<'a, T>(
+    query: &str,
+    result: IResult<&'a str, T, VerboseError<&str>>,
+) -> T {
+    match result {
+        Ok((leftover_input, output)) => {
+            assert_eq!(leftover_input, "");
+            output
+        }
+        Err(e) => match e {
+            nom::Err::Incomplete(needed) => panic!("Needed: {needed:?}"),
+            nom::Err::Error(e) | nom::Err::Failure(e) => {
+                let err_dbg = format!("{e:?}");
+                let human_readable = convert_error(query, e);
+                panic!("Failed!\n{human_readable}\n{err_dbg}")
+            }
+        },
+    }
+}
+
 pub fn parse_sql_expr(input: &str) -> IResult<&str, SQLExpr, VerboseError<&str>> {
     let binop_eq = separated_pair(value_expr, preceded(multispace0, tag("=")), parse_sql_expr)
         .map(|(lhs, rhs): (SQLExpr, SQLExpr)| SQLExpr::Equals(Box::new(lhs), Box::new(rhs)));
@@ -220,7 +240,7 @@ mod test {
 
     use crate::parser::{
         AstSQL, FieldDefinition, SQLExpr, TableLayout, parse_sql_create_table, parse_sql_expr,
-        parse_sql_select,
+        parse_sql_select, unwrap_or_print_error,
     };
 
     #[test]
@@ -290,27 +310,13 @@ mod test {
         let text = "field='test'";
         let result = parse_sql_expr(text);
 
-        match result {
-            Ok((leftover_input, output)) => {
-                assert_eq!(leftover_input, "");
-                //assert_eq!(output, "=")
-                assert_eq!(
-                    output,
-                    SQLExpr::Equals(
-                        SQLExpr::Identifier("field".to_string()).into(),
-                        SQLExpr::StringLiteral("test".to_string()).into()
-                    )
-                )
-            }
-            Err(e) => match e {
-                nom::Err::Incomplete(needed) => panic!("Needed: {needed:?}"),
-                nom::Err::Error(e) | nom::Err::Failure(e) => {
-                    let err_dbg = format!("{e:?}");
-                    let human_readable = convert_error(text, e);
-                    panic!("Failed!\n{human_readable}\n{err_dbg}")
-                }
-            },
-        }
+        assert_eq!(
+            unwrap_or_print_error(text, result),
+            SQLExpr::Equals(
+                SQLExpr::Identifier("field".to_string()).into(),
+                SQLExpr::StringLiteral("test".to_string()).into()
+            )
+        )
     }
 
     #[test]
@@ -346,30 +352,17 @@ mod test {
         let text = " field = 'test' = 'test2' ";
         let result = parse_sql_expr(text);
 
-        match result {
-            Ok((leftover_input, output)) => {
-                assert_eq!(leftover_input, " ");
-                assert_eq!(
-                    output,
-                    SQLExpr::Equals(
-                        SQLExpr::Identifier("field".to_string()).into(),
-                        SQLExpr::Equals(
-                            SQLExpr::StringLiteral("test".to_string()).into(),
-                            SQLExpr::StringLiteral("test2".to_string()).into()
-                        )
-                        .into()
-                    )
+        assert_eq!(
+            unwrap_or_print_error(text, result),
+            SQLExpr::Equals(
+                SQLExpr::Identifier("field".to_string()).into(),
+                SQLExpr::Equals(
+                    SQLExpr::StringLiteral("test".to_string()).into(),
+                    SQLExpr::StringLiteral("test2".to_string()).into()
                 )
-            }
-            Err(e) => match e {
-                nom::Err::Incomplete(needed) => panic!("Needed: {needed:?}"),
-                nom::Err::Error(e) | nom::Err::Failure(e) => {
-                    let err_dbg = format!("{e:?}");
-                    let human_readable = convert_error(text, e);
-                    panic!("Failed!\n{human_readable}\n{err_dbg}")
-                }
-            },
-        }
+                .into()
+            )
+        )
     }
 
     #[test]
@@ -381,48 +374,35 @@ mod test {
 )";
         let result = parse_sql_create_table(input);
 
-        match result {
-            Ok((leftover_input, output)) => {
-                assert_eq!(leftover_input, "");
-                assert_eq!(
-                    output,
-                    TableLayout {
-                        table_name: "oranges".to_string(),
-                        fields: vec![
-                            FieldDefinition {
-                                name: "id".to_string(),
-                                field_type: "integer".to_string(),
-                                is_pk: true,
-                                is_autoincrement: true,
-                                is_not_null: false
-                            },
-                            FieldDefinition {
-                                name: "name".to_string(),
-                                field_type: "text".to_string(),
-                                is_pk: false,
-                                is_autoincrement: false,
-                                is_not_null: false
-                            },
-                            FieldDefinition {
-                                name: "description".to_string(),
-                                field_type: "text".to_string(),
-                                is_pk: false,
-                                is_autoincrement: false,
-                                is_not_null: false
-                            }
-                        ]
+        assert_eq!(
+            unwrap_or_print_error(input, result),
+            TableLayout {
+                table_name: "oranges".to_string(),
+                fields: vec![
+                    FieldDefinition {
+                        name: "id".to_string(),
+                        field_type: "integer".to_string(),
+                        is_pk: true,
+                        is_autoincrement: true,
+                        is_not_null: false
+                    },
+                    FieldDefinition {
+                        name: "name".to_string(),
+                        field_type: "text".to_string(),
+                        is_pk: false,
+                        is_autoincrement: false,
+                        is_not_null: false
+                    },
+                    FieldDefinition {
+                        name: "description".to_string(),
+                        field_type: "text".to_string(),
+                        is_pk: false,
+                        is_autoincrement: false,
+                        is_not_null: false
                     }
-                )
+                ]
             }
-            Err(e) => match e {
-                nom::Err::Incomplete(needed) => println!("Needed: {needed:?}"),
-                nom::Err::Error(e) | nom::Err::Failure(e) => {
-                    let err_dbg = format!("{e:?}");
-                    let human_readable = convert_error(input, e);
-                    panic!("Failed!\n{human_readable}\n{err_dbg}")
-                }
-            },
-        }
+        )
     }
 
     #[test]
@@ -433,48 +413,35 @@ mod test {
 	color text)";
         let result = parse_sql_create_table(input);
 
-        match result {
-            Ok((leftover_input, output)) => {
-                assert_eq!(leftover_input, "");
-                assert_eq!(
-                    output,
-                    TableLayout {
-                        table_name: "apples".to_string(),
-                        fields: vec![
-                            FieldDefinition {
-                                name: "id".to_string(),
-                                field_type: "integer".to_string(),
-                                is_pk: true,
-                                is_autoincrement: true,
-                                is_not_null: false
-                            },
-                            FieldDefinition {
-                                name: "name".to_string(),
-                                field_type: "text".to_string(),
-                                is_pk: false,
-                                is_autoincrement: false,
-                                is_not_null: false
-                            },
-                            FieldDefinition {
-                                name: "color".to_string(),
-                                field_type: "text".to_string(),
-                                is_pk: false,
-                                is_autoincrement: false,
-                                is_not_null: false
-                            }
-                        ]
+        assert_eq!(
+            unwrap_or_print_error(input, result),
+            TableLayout {
+                table_name: "apples".to_string(),
+                fields: vec![
+                    FieldDefinition {
+                        name: "id".to_string(),
+                        field_type: "integer".to_string(),
+                        is_pk: true,
+                        is_autoincrement: true,
+                        is_not_null: false
+                    },
+                    FieldDefinition {
+                        name: "name".to_string(),
+                        field_type: "text".to_string(),
+                        is_pk: false,
+                        is_autoincrement: false,
+                        is_not_null: false
+                    },
+                    FieldDefinition {
+                        name: "color".to_string(),
+                        field_type: "text".to_string(),
+                        is_pk: false,
+                        is_autoincrement: false,
+                        is_not_null: false
                     }
-                )
+                ]
             }
-            Err(e) => match e {
-                nom::Err::Incomplete(needed) => println!("Needed: {needed:?}"),
-                nom::Err::Error(e) | nom::Err::Failure(e) => {
-                    let err_dbg = format!("{e:?}");
-                    let human_readable = convert_error(input, e);
-                    panic!("Failed!\n{human_readable}\n{err_dbg}")
-                }
-            },
-        }
+        )
     }
 
     #[test]
@@ -482,32 +449,19 @@ mod test {
         let input = "CREATE TABLE apples(id integer primary key autoincrement)";
         let result = parse_sql_create_table(input);
 
-        match result {
-            Ok((leftover_input, output)) => {
-                assert_eq!(leftover_input, "");
-                assert_eq!(
-                    output,
-                    TableLayout {
-                        table_name: "apples".to_string(),
-                        fields: vec![FieldDefinition {
-                            name: "id".to_string(),
-                            field_type: "integer".to_string(),
-                            is_pk: true,
-                            is_autoincrement: true,
-                            is_not_null: false
-                        }]
-                    }
-                )
+        assert_eq!(
+            unwrap_or_print_error(input, result),
+            TableLayout {
+                table_name: "apples".to_string(),
+                fields: vec![FieldDefinition {
+                    name: "id".to_string(),
+                    field_type: "integer".to_string(),
+                    is_pk: true,
+                    is_autoincrement: true,
+                    is_not_null: false
+                }]
             }
-            Err(e) => match e {
-                nom::Err::Incomplete(needed) => println!("Needed: {needed:?}"),
-                nom::Err::Error(e) | nom::Err::Failure(e) => {
-                    let err_dbg = format!("{e:?}");
-                    let human_readable = convert_error(input, e);
-                    panic!("Failed!\n{human_readable}\n{err_dbg}")
-                }
-            },
-        }
+        )
     }
 
     #[test]
@@ -515,26 +469,13 @@ mod test {
         let input = "CREATE TABLE apples()";
         let result = parse_sql_create_table(input);
 
-        match result {
-            Ok((leftover_input, output)) => {
-                assert_eq!(leftover_input, "");
-                assert_eq!(
-                    output,
-                    TableLayout {
-                        table_name: "apples".to_string(),
-                        fields: vec![]
-                    }
-                )
+        assert_eq!(
+            unwrap_or_print_error(input, result),
+            TableLayout {
+                table_name: "apples".to_string(),
+                fields: vec![]
             }
-            Err(e) => match e {
-                nom::Err::Incomplete(needed) => println!("Needed: {needed:?}"),
-                nom::Err::Error(e) | nom::Err::Failure(e) => {
-                    let err_dbg = format!("{e:?}");
-                    let human_readable = convert_error(input, e);
-                    panic!("Failed!\n{human_readable}\n{err_dbg}")
-                }
-            },
-        }
+        )
     }
 
     #[test]
@@ -542,41 +483,28 @@ mod test {
         let input = "CREATE TABLE sqlite_sequence(name,seq)";
         let result = parse_sql_create_table(input);
 
-        match result {
-            Ok((leftover_input, output)) => {
-                assert_eq!(leftover_input, "");
-                assert_eq!(
-                    output,
-                    TableLayout {
-                        table_name: "sqlite_sequence".to_string(),
-                        fields: vec![
-                            FieldDefinition {
-                                name: "name".to_string(),
-                                field_type: "BLOB".to_string(),
-                                is_pk: false,
-                                is_autoincrement: false,
-                                is_not_null: false
-                            },
-                            FieldDefinition {
-                                name: "seq".to_string(),
-                                field_type: "BLOB".to_string(),
-                                is_pk: false,
-                                is_autoincrement: false,
-                                is_not_null: false
-                            }
-                        ]
+        assert_eq!(
+            unwrap_or_print_error(input, result),
+            TableLayout {
+                table_name: "sqlite_sequence".to_string(),
+                fields: vec![
+                    FieldDefinition {
+                        name: "name".to_string(),
+                        field_type: "BLOB".to_string(),
+                        is_pk: false,
+                        is_autoincrement: false,
+                        is_not_null: false
+                    },
+                    FieldDefinition {
+                        name: "seq".to_string(),
+                        field_type: "BLOB".to_string(),
+                        is_pk: false,
+                        is_autoincrement: false,
+                        is_not_null: false
                     }
-                )
+                ]
             }
-            Err(e) => match e {
-                nom::Err::Incomplete(needed) => println!("Needed: {needed:?}"),
-                nom::Err::Error(e) | nom::Err::Failure(e) => {
-                    let err_dbg = format!("{e:?}");
-                    let human_readable = convert_error(input, e);
-                    panic!("Failed!\n{human_readable}\n{err_dbg}")
-                }
-            },
-        }
+        )
     }
 
     #[test]
@@ -584,47 +512,34 @@ mod test {
         let input = "CREATE TABLE \"superheroes\" (id integer primary key autoincrement, name text not null, eye_color text)";
         let result = parse_sql_create_table(input);
 
-        match result {
-            Ok((leftover_input, output)) => {
-                assert_eq!(leftover_input, "");
-                assert_eq!(
-                    output,
-                    TableLayout {
-                        table_name: "superheroes".to_string(),
-                        fields: vec![
-                            FieldDefinition {
-                                name: "id".to_string(),
-                                field_type: "integer".to_string(),
-                                is_pk: true,
-                                is_autoincrement: true,
-                                is_not_null: false
-                            },
-                            FieldDefinition {
-                                name: "name".to_string(),
-                                field_type: "text".to_string(),
-                                is_pk: false,
-                                is_autoincrement: false,
-                                is_not_null: true
-                            },
-                            FieldDefinition {
-                                name: "eye_color".to_string(),
-                                field_type: "text".to_string(),
-                                is_pk: false,
-                                is_autoincrement: false,
-                                is_not_null: false
-                            }
-                        ]
+        assert_eq!(
+            unwrap_or_print_error(input, result),
+            TableLayout {
+                table_name: "superheroes".to_string(),
+                fields: vec![
+                    FieldDefinition {
+                        name: "id".to_string(),
+                        field_type: "integer".to_string(),
+                        is_pk: true,
+                        is_autoincrement: true,
+                        is_not_null: false
+                    },
+                    FieldDefinition {
+                        name: "name".to_string(),
+                        field_type: "text".to_string(),
+                        is_pk: false,
+                        is_autoincrement: false,
+                        is_not_null: true
+                    },
+                    FieldDefinition {
+                        name: "eye_color".to_string(),
+                        field_type: "text".to_string(),
+                        is_pk: false,
+                        is_autoincrement: false,
+                        is_not_null: false
                     }
-                )
+                ]
             }
-            Err(e) => match e {
-                nom::Err::Incomplete(needed) => println!("Needed: {needed:?}"),
-                nom::Err::Error(e) | nom::Err::Failure(e) => {
-                    let err_dbg = format!("{e:?}");
-                    let human_readable = convert_error(input, e);
-                    panic!("Failed!\n{human_readable}\n{err_dbg}")
-                }
-            },
-        }
+        );
     }
 }
