@@ -51,8 +51,26 @@ pub enum AstSQL {
     },
 }
 
+fn identifier(input: &str) -> IResult<&str, &str, VerboseError<&str>> {
+    alt((
+        recognize((
+            alt((alpha1, tag("_"))),
+            many0(alt((alphanumeric1, tag("_")))),
+        )),
+        delimited(
+            tag("\""),
+            recognize((
+                alt((alpha1, tag("_"))),
+                many0(alt((alphanumeric1, tag("_")))),
+            )),
+            tag("\""),
+        ),
+    ))
+    .parse(input)
+}
+
 pub fn parse_sql_select(input: &str) -> IResult<&str, AstSQL, VerboseError<&str>> {
-    let field = preceded(multispace0, alt((tag_no_case("count(*)"), alphanumeric1)));
+    let field = preceded(multispace0, alt((tag_no_case("count(*)"), identifier)));
 
     let fields_parser = separated_list1(tag(","), field);
 
@@ -61,7 +79,7 @@ pub fn parse_sql_select(input: &str) -> IResult<&str, AstSQL, VerboseError<&str>
         separated_pair(
             fields_parser,
             (multispace1, tag("from"), multispace1),
-            alphanumeric1,
+            identifier,
         ),
     )
     .and(opt(((multispace1, tag_no_case("where")), parse_sql_expr)))
@@ -77,14 +95,6 @@ pub fn parse_sql_select(input: &str) -> IResult<&str, AstSQL, VerboseError<&str>
 }
 
 pub fn parse_sql_create_table(input: &str) -> IResult<&str, TableLayout, VerboseError<&str>> {
-    fn identifier(input: &str) -> IResult<&str, &str, VerboseError<&str>> {
-        recognize((
-            alt((alpha1, tag("_"))),
-            many0(alt((alphanumeric1, tag("_")))),
-        ))
-        .parse(input)
-    }
-
     let create_table_prefix = (tag_no_case("create"), multispace1, tag_no_case("table"));
     let create_table = ws(create_table_prefix);
 
@@ -203,60 +213,77 @@ where
     delimited(multispace0, inner, multispace0)
 }
 
-#[test]
-fn test_sql_parsing() {
-    let (leftover_input, output) = parse_sql_select("select field from table").unwrap();
-    assert_eq!(leftover_input, "");
-    assert_eq!(
-        output,
-        AstSQL::Select {
-            fields: vec!["field".to_string()],
-            from: "table".to_string(),
-            where_expr: None
-        }
-    )
-}
-
-#[test]
-fn test_sql_parsing_many_fields() {
-    let (leftover_input, output) = parse_sql_select("select field1, field2 from table").unwrap();
-    assert_eq!(leftover_input, "");
-    assert_eq!(
-        output,
-        AstSQL::Select {
-            fields: vec!["field1".to_string(), "field2".to_string()],
-            from: "table".to_string(),
-            where_expr: None
-        }
-    )
-}
-
-#[test]
-fn test_sql_parsing_many_fields_with_where() {
-    let (leftover_input, output) =
-        parse_sql_select("select field1, field2 from table where field1 = 'test'").unwrap();
-    assert_eq!(leftover_input, "");
-    assert_eq!(
-        output,
-        AstSQL::Select {
-            fields: vec!["field1".to_string(), "field2".to_string()],
-            from: "table".to_string(),
-            where_expr: Some(SQLExpr::Equals(
-                SQLExpr::Identifier("field1".into()).into(),
-                SQLExpr::Identifier("test".into()).into()
-            ))
-        }
-    )
-}
-
 #[cfg(test)]
 mod test {
 
     use nom_language::error::convert_error;
 
     use crate::parser::{
-        FieldDefinition, SQLExpr, TableLayout, parse_sql_create_table, parse_sql_expr,
+        AstSQL, FieldDefinition, SQLExpr, TableLayout, parse_sql_create_table, parse_sql_expr,
+        parse_sql_select,
     };
+
+    #[test]
+    fn test_sql_parsing() {
+        let (leftover_input, output) = parse_sql_select("select field from table").unwrap();
+        assert_eq!(leftover_input, "");
+        assert_eq!(
+            output,
+            AstSQL::Select {
+                fields: vec!["field".to_string()],
+                from: "table".to_string(),
+                where_expr: None
+            }
+        )
+    }
+
+    #[test]
+    fn test_sql_parsing_fields_underscore() {
+        let (leftover_input, output) =
+            parse_sql_select("select eye_color from superheroes").unwrap();
+        assert_eq!(leftover_input, "");
+        assert_eq!(
+            output,
+            AstSQL::Select {
+                fields: vec!["eye_color".to_string()],
+                from: "table".to_string(),
+                where_expr: None
+            }
+        )
+    }
+
+    #[test]
+    fn test_sql_parsing_many_fields() {
+        let (leftover_input, output) =
+            parse_sql_select("select field1, field2 from table").unwrap();
+        assert_eq!(leftover_input, "");
+        assert_eq!(
+            output,
+            AstSQL::Select {
+                fields: vec!["field1".to_string(), "field2".to_string()],
+                from: "table".to_string(),
+                where_expr: None
+            }
+        )
+    }
+
+    #[test]
+    fn test_sql_parsing_many_fields_with_where() {
+        let (leftover_input, output) =
+            parse_sql_select("select field1, field2 from table where field1 = 'test'").unwrap();
+        assert_eq!(leftover_input, "");
+        assert_eq!(
+            output,
+            AstSQL::Select {
+                fields: vec!["field1".to_string(), "field2".to_string()],
+                from: "table".to_string(),
+                where_expr: Some(SQLExpr::Equals(
+                    SQLExpr::Identifier("field1".into()).into(),
+                    SQLExpr::StringLiteral("test".into()).into()
+                ))
+            }
+        )
+    }
 
     #[test]
     fn parse_expr_compare_field_to_str() {
@@ -533,6 +560,55 @@ mod test {
                             FieldDefinition {
                                 name: "seq".to_string(),
                                 field_type: "BLOB".to_string(),
+                                is_pk: false,
+                                is_autoincrement: false,
+                                is_not_null: false
+                            }
+                        ]
+                    }
+                )
+            }
+            Err(e) => match e {
+                nom::Err::Incomplete(needed) => println!("Needed: {needed:?}"),
+                nom::Err::Error(e) | nom::Err::Failure(e) => {
+                    let err_dbg = format!("{e:?}");
+                    let human_readable = convert_error(input, e);
+                    panic!("Failed!\n{human_readable}\n{err_dbg}")
+                }
+            },
+        }
+    }
+
+    #[test]
+    fn test_sql_parse_create_table_superheroes() {
+        let input = "CREATE TABLE \"superheroes\" (id integer primary key autoincrement, name text not null, eye_color text)";
+        let result = parse_sql_create_table(input);
+
+        match result {
+            Ok((leftover_input, output)) => {
+                assert_eq!(leftover_input, "");
+                assert_eq!(
+                    output,
+                    TableLayout {
+                        table_name: "superheroes".to_string(),
+                        fields: vec![
+                            FieldDefinition {
+                                name: "id".to_string(),
+                                field_type: "integer".to_string(),
+                                is_pk: true,
+                                is_autoincrement: true,
+                                is_not_null: false
+                            },
+                            FieldDefinition {
+                                name: "name".to_string(),
+                                field_type: "text".to_string(),
+                                is_pk: false,
+                                is_autoincrement: false,
+                                is_not_null: true
+                            },
+                            FieldDefinition {
+                                name: "eye_color".to_string(),
+                                field_type: "text".to_string(),
                                 is_pk: false,
                                 is_autoincrement: false,
                                 is_not_null: false

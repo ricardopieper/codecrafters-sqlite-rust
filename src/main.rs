@@ -3,9 +3,12 @@ mod parser;
 use anyhow::{Result, bail};
 use nom::HexDisplay;
 use nom_language::error::convert_error;
+use std::cell;
 use std::fs::File;
+use std::io::Read;
 use std::ops::{Add, Index};
 use std::os::unix::fs::FileExt;
+use std::slice::IterMut;
 
 use crate::Value::Boolean;
 use crate::parser::{AstSQL, TableLayout};
@@ -70,71 +73,95 @@ impl Page {
             &self[self.header.cell_pointer_array_ptr..],
             self.header.number_of_cells,
         );
+        //println!("{:?}", self.header);
+        let cell_data;
+        if self.header.page_type == PageType::LeafTableBTree {
+            let mut cells = vec![];
 
-        let mut cells = vec![];
-        for offset in ptrs.iter() {
-            let (payload_size, read_bytes) = self.read_varint(*offset);
-            let rowid_offset = offset + read_bytes;
-            let (rowid, read_bytes_after_rowid) = self.read_varint(rowid_offset);
+            for offset in ptrs.iter() {
+                let (payload_size, read_bytes) = self.read_varint(*offset);
+                let rowid_offset = offset + read_bytes;
+                let (rowid, read_bytes_after_rowid) = self.read_varint(rowid_offset);
 
-            let usable_page_size =
-                self.db_header.page_size - self.db_header.reserved_space_in_pages as u16;
-            let mut bytes_not_overflown = payload_size.0 as u16;
-            //this is the entire magic described in the docs - idk what this means yet.
-            let x = usable_page_size - 35;
-            if payload_size.0 as u16 > x {
-                let m = ((usable_page_size - 12) * 32 / 255) - 23;
-                let k = m + ((payload_size.0 as u16 - m) % (usable_page_size - 4));
-                bytes_not_overflown = if k <= x || k <= m { k } else { m }
-            }
-            if bytes_not_overflown != payload_size.0 as u16 {
-                panic!("Page cell overflows - unsupported");
-            }
-
-            let payload_begin = rowid_offset + read_bytes_after_rowid;
-            let (header_size_in_bytes, header_size_bytes_read) = self.read_varint(payload_begin);
-
-            let mut current_record_column_type = payload_begin + header_size_bytes_read;
-
-            let mut cell_types = vec![];
-            loop {
-                //would read past the header
-                if current_record_column_type.0
-                    >= (payload_begin.0 + header_size_in_bytes.0 as u16) as u16
-                {
-                    break;
+                let usable_page_size =
+                    self.db_header.page_size - self.db_header.reserved_space_in_pages as u16;
+                let mut bytes_not_overflown = payload_size.0 as u16;
+                //this is the entire magic described in the docs - idk what this means yet.
+                let x = usable_page_size - 35;
+                if payload_size.0 as u16 > x {
+                    let m = ((usable_page_size - 12) * 32 / 255) - 23;
+                    let k = m + ((payload_size.0 as u16 - m) % (usable_page_size - 4));
+                    bytes_not_overflown = if k <= x || k <= m { k } else { m }
                 }
-                let (cell_type, read) = self.read_varint(current_record_column_type);
-                current_record_column_type = current_record_column_type + read;
+                if bytes_not_overflown != payload_size.0 as u16 {
+                    panic!("Page cell overflows - unsupported");
+                }
 
-                let parsed = CellType::parse(cell_type.0);
-                cell_types.push(parsed);
-            }
-            let mut current_cell_content_offset = current_record_column_type;
+                let payload_begin = rowid_offset + read_bytes_after_rowid;
+                let (header_size_in_bytes, header_size_bytes_read) =
+                    self.read_varint(payload_begin);
 
-            let mut cell_values = vec![];
-            for ty in cell_types {
-                let read_size = ty.size();
+                let mut current_record_column_type = payload_begin + header_size_bytes_read;
 
-                cell_values.push(CellValuePointer {
-                    cell_type: ty,
-                    positioned_at: current_cell_content_offset,
+                let mut cell_types = vec![];
+                loop {
+                    //would read past the header
+                    if current_record_column_type.0
+                        >= (payload_begin.0 + header_size_in_bytes.0 as u16) as u16
+                    {
+                        break;
+                    }
+                    let (cell_type, read) = self.read_varint(current_record_column_type);
+                    current_record_column_type = current_record_column_type + read;
+
+                    let parsed = CellType::parse(cell_type.0);
+                    cell_types.push(parsed);
+                }
+                let mut current_cell_content_offset = current_record_column_type;
+
+                let mut cell_values = vec![];
+                for ty in cell_types {
+                    let read_size = ty.size();
+
+                    cell_values.push(CellValuePointer {
+                        cell_type: ty,
+                        positioned_at: current_cell_content_offset,
+                    });
+                    current_cell_content_offset =
+                        PageOffset(current_cell_content_offset.0 + read_size as u16);
+                }
+                cells.push(TableBTreeLeafCell {
+                    offset: *offset,
+                    amount_stored_inline: payload_size.0 as u16,
+                    overflows: false,
+                    values: cell_values,
+                    rowid,
                 });
-                current_cell_content_offset =
-                    PageOffset(current_cell_content_offset.0 + read_size as u16);
             }
-            cells.push(Cell {
-                offset: *offset,
-                amount_stored_inline: payload_size.0 as u16,
-                overflows: false,
-                values: cell_values,
-                rowid,
-            });
+            cell_data = CellLayouts::TableBTreeLeaf(cells);
+        } else if self.header.page_type == PageType::InteriorTableBTree {
+            let mut cells = vec![];
+
+            for offset in ptrs.iter() {
+                let left_child_ptr = u32::from_be_bytes(
+                    self.bytes[offset.0 as usize..(offset.0 + 4) as usize]
+                        .try_into()
+                        .unwrap(),
+                );
+                let (key, _) = self.read_varint(offset + 4);
+                cells.push(TableBTreeInteriorCell {
+                    left_child_ptr,
+                    key,
+                })
+            }
+            cell_data = CellLayouts::TableBTreeInterior(cells);
+        } else {
+            panic!("Invalid page type: {:?}", self.header.page_type)
         }
         ParsedPage {
             db_header: self.db_header,
             header: self.header,
-            cells,
+            cells: cell_data,
         }
     }
 }
@@ -152,7 +179,7 @@ impl CellValuePointer {
 }
 
 #[derive(Debug, Clone)]
-struct Cell {
+struct TableBTreeLeafCell {
     offset: PageOffset,
     overflows: bool,
     amount_stored_inline: u16,
@@ -161,10 +188,22 @@ struct Cell {
 }
 
 #[derive(Debug, Clone)]
+struct TableBTreeInteriorCell {
+    left_child_ptr: u32, //Page
+    key: Varint,
+}
+
+#[derive(Debug, Clone)]
+pub enum CellLayouts {
+    TableBTreeLeaf(Vec<TableBTreeLeafCell>),
+    TableBTreeInterior(Vec<TableBTreeInteriorCell>),
+}
+
+#[derive(Debug, Clone)]
 struct ParsedPage {
     header: PageHeader,
     db_header: DbHeader,
-    cells: Vec<Cell>,
+    cells: CellLayouts,
 }
 
 impl Index<PageOffset> for Page {
@@ -392,7 +431,7 @@ impl CellType {
             CellType::Int(bytes) => match bytes {
                 1 => (CellValue::Int(page_at[0] as i64), BytesRead(1)),
                 2 => (
-                    CellValue::Int(i16::from_be_bytes(page_at.try_into().unwrap()) as i64),
+                    CellValue::Int(i16::from_be_bytes([page_at[0], page_at[1]]) as i64),
                     BytesRead(2),
                 ),
                 3 => (
@@ -402,7 +441,9 @@ impl CellType {
                     BytesRead(3),
                 ),
                 4 => (
-                    CellValue::Int(i32::from_be_bytes(page_at.try_into().unwrap()) as i64),
+                    CellValue::Int(i32::from_be_bytes([
+                        page_at[0], page_at[1], page_at[2], page_at[3],
+                    ]) as i64),
                     BytesRead(4),
                 ),
                 6 => (
@@ -413,7 +454,10 @@ impl CellType {
                     BytesRead(6),
                 ),
                 8 => (
-                    CellValue::Int(i64::from_be_bytes(page_at.try_into().unwrap())),
+                    CellValue::Int(i64::from_be_bytes([
+                        page_at[0], page_at[1], page_at[2], page_at[3], page_at[4], page_at[5],
+                        page_at[6], page_at[7],
+                    ])),
                     BytesRead(8),
                 ),
                 _ => unreachable!(),
@@ -637,7 +681,10 @@ impl DatabaseSchemas {
         let parsed = page.parse_page();
 
         let mut schemas = DatabaseSchemas { tables: vec![] };
-        for cell in parsed.cells.iter() {
+        let CellLayouts::TableBTreeLeaf(cells) = parsed.cells else {
+            panic!("Database schema for now only supports reading table btrees")
+        };
+        for cell in cells {
             let table_name_val = &cell.values[1];
 
             let (CellValue::String(table_name), _) = table_name_val.read(&page) else {
@@ -683,13 +730,31 @@ struct QueryRunner<'db_file> {
     file: &'db_file File,
     db_schema: DatabaseSchemas,
     db_header: DbHeader,
-    current_page: Option<(Page, ParsedPage)>,
+    current_leaf_page: Option<QueryCursorPageNode>,
 }
 
-struct QueryResult {
-    column_names: Vec<String>,
-    column_types: Vec<CellType>,
-    records: Vec<Vec<Value>>,
+struct QueryCursorPageNode {
+    is_page_root: bool,
+    parent_page: u32,
+    next: usize, //next index on pages_to_visit that we need to visit,
+    page: Page,
+    parsed: ParsedPage,
+    already_visited_rightmost: bool,
+    is_rightmost: bool,
+}
+
+#[derive(Eq, PartialEq)]
+pub enum QueryCursorStage {
+    IteratingOnTableLeaf { num_cells: usize },
+    //EndingIteratingOnTableLeaf,
+    TopLevelLogic,
+}
+struct QueryCursor<'db_file> {
+    selectors: Vec<Run>,
+    where_expr: Run,
+    page_stack: Vec<QueryCursorPageNode>,
+    runner: QueryRunner<'db_file>,
+    stage: QueryCursorStage,
 }
 
 impl<'db_file> QueryRunner<'db_file> {
@@ -706,11 +771,11 @@ impl<'db_file> QueryRunner<'db_file> {
             file,
             db_schema,
             db_header,
-            current_page: None,
+            current_leaf_page: None,
         }
     }
 
-    fn run(&mut self, sql: AstSQL) -> QueryResult {
+    fn start(mut self, sql: AstSQL) -> QueryCursor<'db_file> {
         let AstSQL::Select {
             fields,
             from,
@@ -733,69 +798,182 @@ impl<'db_file> QueryRunner<'db_file> {
         let result_columns: Vec<_> = fields.clone();
 
         let current_page = table_schema.first_page(self.file, self.db_header);
-        let current_parsed_page = current_page.parse_page();
-        //self.current_page = Some((table_page, current));
-        self.current_page = Some((current_page, current_parsed_page));
-        let Some((_, ref_current_parsed_page)) = &self.current_page else {
-            unreachable!()
-        };
 
-        let mut records = vec![];
-
-        let mut column_types = vec![];
-
-        let fields_as_exprs_compiled = result_columns
+        let selectors = result_columns
             .iter()
             .map(|f| {
                 QueryPlanner::compile_expr(&self.db_schema, &from, &SQLExpr::Identifier(f.clone()))
             })
             .collect::<Vec<_>>();
 
-        loop {
-            for cell in ref_current_parsed_page.cells.iter() {
-                let mut record = vec![];
-                //@TODO this is incorrect, if 0 results it does not return schema
-                if column_types.is_empty() {
-                    column_types = cell.values.iter().map(|v| v.cell_type).collect();
-                }
-                let Boolean(true) = where_expr(self) else {
-                    self.cursor.cell_number += 1;
-                    continue;
-                };
-                for expr in fields_as_exprs_compiled.iter() {
-                    record.push(expr(self))
-                }
-                records.push(record);
-                self.cursor.cell_number += 1;
-            }
-            //todo
-            break;
-        }
-        QueryResult {
-            column_names: result_columns,
-            column_types: column_types,
-            records: records,
-        }
+        QueryCursor::new(self, selectors, where_expr, current_page)
     }
 
-    fn get_current_cell(&self) -> &Cell {
-        let Some((_, parsed)) = &self.current_page else {
+    fn get_current_cell(&self) -> &TableBTreeLeafCell {
+        let Some(node) = &self.current_leaf_page else {
             panic!("No query running to get data");
         };
-        &parsed.cells[self.cursor.cell_number as usize]
+        let CellLayouts::TableBTreeLeaf(cells) = &node.parsed.cells else {
+            panic!("cannot get row for interior btree table cell")
+        };
+        &cells[self.cursor.cell_number as usize]
     }
     fn get_data_at_current_row(&self, index: usize) -> CellValuePointer {
-        let Some((_, parsed)) = &self.current_page else {
-            panic!("No query running to get data");
-        };
-        parsed.cells[self.cursor.cell_number as usize].values[index]
+        let cell = self.get_current_cell();
+        cell.values[index]
     }
 
     fn get_current_page(&self) -> &Page {
-        let Some((page, _)) = &self.current_page else {
+        let Some(node) = &self.current_leaf_page else {
             panic!("No query running to get data");
         };
-        return page;
+        return &node.page;
+    }
+}
+
+impl<'db_file> QueryCursor<'db_file> {
+    pub fn new(
+        runner: QueryRunner<'db_file>,
+        selectors: Vec<Run>,
+        where_expr: Run,
+        first_page: Page,
+    ) -> QueryCursor<'db_file> {
+        let parsed_page = first_page.parse_page();
+        QueryCursor {
+            selectors: selectors,
+            where_expr: where_expr,
+            page_stack: vec![QueryCursorPageNode {
+                parent_page: 0,
+                next: 0,
+                already_visited_rightmost: false,
+                page: first_page,
+                parsed: parsed_page,
+                is_rightmost: false,
+                is_page_root: true,
+            }],
+            runner,
+            stage: QueryCursorStage::TopLevelLogic,
+        }
+    }
+
+    fn is_end_of_leaf(&self, expected_leaf_size: usize) -> bool {
+        self.runner.cursor.cell_number as usize > expected_leaf_size - 1
+    }
+}
+
+impl<'db_file> Iterator for QueryCursor<'db_file> {
+    type Item = Vec<Value>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.page_stack.is_empty() || self.runner.current_leaf_page.is_some() {
+            if let QueryCursorStage::IteratingOnTableLeaf { num_cells } = self.stage {
+                if self.is_end_of_leaf(num_cells) {
+                    let is_right = self.runner.current_leaf_page.as_ref().unwrap().is_rightmost;
+                    let Some(parent_node) = self.page_stack.last_mut() else {
+                        if !self.runner.current_leaf_page.as_ref().unwrap().is_page_root {
+                            panic!(
+                                "End of leaf iteration on non-root leaf page and it does not have a parent"
+                            )
+                        } else {
+                            //end of iteration on a root page
+                            return None;
+                        }
+                    };
+                    let CellLayouts::TableBTreeInterior(_) = parent_node.parsed.cells else {
+                        panic!("Expected parent to be an interior btree node");
+                    };
+                    if is_right {
+                        parent_node.already_visited_rightmost = true;
+                    }
+                    parent_node.next += 1;
+                    self.stage = QueryCursorStage::TopLevelLogic;
+                    self.runner.current_leaf_page = None;
+                    continue;
+                } else {
+                    //skip all cases where the where statement would return false
+                    while !self.is_end_of_leaf(num_cells)
+                        && let Value::Boolean(false) = (self.where_expr)(&self.runner)
+                    {
+                        self.runner.cursor.cell_number += 1;
+                    }
+                    if !self.is_end_of_leaf(num_cells) {
+                        let mut record = vec![];
+                        for expr in self.selectors.iter() {
+                            record.push((expr)(&self.runner))
+                        }
+                        self.runner.cursor.cell_number += 1;
+
+                        return Some(record);
+                    } else {
+                        //end of leaf, reevaluate end condition
+                        continue;
+                    }
+                }
+            }
+
+            let node = self.page_stack.pop().unwrap();
+            if node.already_visited_rightmost {
+                continue;
+            }
+            let node_page = node.parsed.header.page_number;
+
+            //if it's an interior table btree node, check if we already processed every node
+            if let CellLayouts::TableBTreeInterior(cells) = &node.parsed.cells {
+                self.runner.current_leaf_page = None;
+                //next would put the pointer beyond the cells
+                let is_beyond_cells = cells.len() > 0 && node.next > cells.len() - 1;
+
+                let (page_ptr_to_read, is_rightmost) = if is_beyond_cells {
+                    (node.parsed.header.rightmost_ptr.unwrap().0, true)
+                } else {
+                    (cells[node.next].left_child_ptr, false)
+                };
+
+                let mut buf = vec![0; self.runner.db_header.page_size as usize];
+                self.runner
+                    .file
+                    .read_exact_at(
+                        &mut buf,
+                        (page_ptr_to_read - 1) as u64 * self.runner.db_header.page_size as u64,
+                    )
+                    .unwrap();
+                let header = PageHeader::new(&buf, false, page_ptr_to_read);
+                let page = Page::new(header, self.runner.db_header, buf);
+                let parsed = page.parse_page();
+                //re-stack the node, it hasn't been consumed yet
+                self.page_stack.push(node);
+                self.page_stack.push(QueryCursorPageNode {
+                    parent_page: node_page,
+                    next: 0,
+                    already_visited_rightmost: false,
+                    page,
+                    parsed,
+                    is_rightmost: is_rightmost,
+                    is_page_root: false,
+                });
+            } else if let CellLayouts::TableBTreeLeaf(_) = &node.parsed.cells {
+                self.runner.current_leaf_page = Some(node);
+                let Some(node) = self.runner.current_leaf_page.as_ref() else {
+                    unreachable!();
+                };
+                //println!("Visiting page {}", ref_page_parsed.header.page_number);
+
+                self.runner.cursor.cell_number = 0;
+                self.runner.cursor.page_number = node.parsed.header.page_number;
+                let CellLayouts::TableBTreeLeaf(cells) = &node.parsed.cells else {
+                    unreachable!("This is just a re-borrow of the same data")
+                };
+                //re-stack the node, it hasn't been consumed yet
+                //self.page_stack.push(node);
+                self.stage = QueryCursorStage::IteratingOnTableLeaf {
+                    num_cells: cells.len(),
+                };
+            } else {
+                unimplemented!("Cell layout not implemented yet.")
+            }
+        }
+
+        return None;
     }
 }
 
@@ -832,7 +1010,10 @@ impl QueryPlanner {
 
                 let field = &table.layout.fields[index_of_field];
                 if field.is_pk && field.field_type.eq_ignore_ascii_case("integer") {
-                    return Box::new(|qr| Value::Int(qr.get_current_cell().rowid.0));
+                    return Box::new(|qr| {
+                        let table_btree_cell = qr.get_current_cell();
+                        Value::Int(table_btree_cell.rowid.0)
+                    });
                 }
                 return Box::new(move |qr| {
                     let col: CellValuePointer = qr.get_data_at_current_row(index_of_field);
@@ -935,11 +1116,8 @@ fn main() -> Result<()> {
                     panic!("count only supported without where and by itself")
                 }
 
-                let mut query_runner = QueryRunner::new(&file, schemas, db_header);
-
-                let result = query_runner.run(parsed_sql);
-                let mut to_print = vec![];
-                for row in result.records.iter() {
+                let query_runner = QueryRunner::new(&file, schemas, db_header);
+                for row in query_runner.start(parsed_sql) {
                     let mut string_reps = vec![];
 
                     for cell_value in row {
@@ -952,10 +1130,7 @@ fn main() -> Result<()> {
                             Value::String(s) => s.to_string(),
                         })
                     }
-                    to_print.push(string_reps);
-                }
-                for r in to_print {
-                    println!("{}", r.join("|"))
+                    println!("{}", string_reps.join("|"))
                 }
             }
         }

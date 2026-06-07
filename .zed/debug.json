@@ -2,11 +2,15 @@
   {
     "label": "Build & Debug native binary",
     "adapter": "CodeLLDB",
+    "request": "launch",
     "build": {
       "command": "cargo",
       "args": ["build"],
     },
+    "program": "$ZED_WORKTREE_ROOT/target/debug/codecrafters-sqlite",
     // sourceLanguages is required for CodeLLDB (not GDB) when using Rust
     "sourceLanguages": ["rust"],
+    "args": ["sample.db", "select id, name from oranges"],
+    "cwd": "$ZED_WORKTREE_ROOT",
   },
 ]
