@@ -52,6 +52,28 @@ pub enum AstSQL {
     },
 }
 
+#[derive(Eq, PartialEq, Debug, Clone)]
+pub struct FieldDefinition {
+    pub name: String,
+    pub field_type: String,
+    pub is_pk: bool,
+    pub is_autoincrement: bool,
+    pub is_not_null: bool,
+}
+
+#[derive(Eq, PartialEq, Debug, Clone)]
+pub struct TableDeclaration {
+    pub table_name: String,
+    pub fields: Vec<FieldDefinition>,
+}
+
+#[derive(Eq, PartialEq, Debug, Clone)]
+pub struct IndexDeclaration {
+    pub index_name: String,
+    pub table_name: String,
+    pub fields: Vec<String>,
+}
+
 fn identifier(input: &str) -> IResult<&str, &str, VerboseError<&str>> {
     alt((
         recognize((
@@ -95,7 +117,7 @@ pub fn parse_sql_select(input: &str) -> IResult<&str, AstSQL, VerboseError<&str>
     .parse(input)
 }
 
-pub fn parse_sql_create_table(input: &str) -> IResult<&str, TableLayout, VerboseError<&str>> {
+pub fn parse_sql_create_table(input: &str) -> IResult<&str, TableDeclaration, VerboseError<&str>> {
     let create_table_prefix = (tag_no_case("create"), multispace1, tag_no_case("table"));
     let create_table = ws(create_table_prefix);
 
@@ -142,7 +164,7 @@ pub fn parse_sql_create_table(input: &str) -> IResult<&str, TableLayout, Verbose
     let end_parse = terminated(table_parse, (multispace0, tag(")"), multispace0));
 
     end_parse
-        .map(|(table_name, table)| TableLayout {
+        .map(|(table_name, table)| TableDeclaration {
             table_name: table_name.to_string(),
             fields: table
                 .iter()
@@ -156,6 +178,19 @@ pub fn parse_sql_create_table(input: &str) -> IResult<&str, TableLayout, Verbose
                 .collect(),
         })
         .parse(input)
+}
+
+pub enum DataDefinition {
+    Table(TableDeclaration),
+    Index(IndexDeclaration),
+}
+
+pub fn parse_sql_ddl(input: &str) -> IResult<&str, DataDefinition, VerboseError<&str>> {
+    alt((
+        parse_sql_create_table.map(|t| DataDefinition::Table(t)),
+        parse_sql_create_index.map(|i| DataDefinition::Index(i)),
+    ))
+    .parse(input)
 }
 
 pub fn value_expr<'a>(input: &str) -> IResult<&str, SQLExpr, VerboseError<&str>> {
@@ -212,26 +247,42 @@ pub fn parse_sql_expr(input: &str) -> IResult<&str, SQLExpr, VerboseError<&str>>
     return alternatives.parse(input);
 }
 
-#[derive(Eq, PartialEq, Debug, Clone)]
-pub struct FieldDefinition {
-    pub name: String,
-    pub field_type: String,
-    pub is_pk: bool,
-    pub is_autoincrement: bool,
-    pub is_not_null: bool,
-}
-
-#[derive(Eq, PartialEq, Debug, Clone)]
-pub struct TableLayout {
-    pub table_name: String,
-    pub fields: Vec<FieldDefinition>,
-}
-
 pub fn ws<'a, O, E: ParseError<&'a str>, F>(inner: F) -> impl Parser<&'a str, Output = O, Error = E>
 where
     F: Parser<&'a str, Output = O, Error = E>,
 {
     delimited(multispace0, inner, multispace0)
+}
+
+pub fn parse_sql_create_index(input: &str) -> IResult<&str, IndexDeclaration, VerboseError<&str>> {
+    let create_index_prefix = (tag_no_case("create"), multispace1, tag_no_case("index"));
+    let create_index = ws(create_index_prefix);
+
+    let create_index_with_name = context(
+        "index name",
+        preceded(create_index, preceded(multispace0, identifier)),
+    );
+    let create_index_with_name_and_table_name = separated_pair(
+        preceded(multispace0, create_index_with_name),
+        preceded(multispace1, tag_no_case("on")),
+        preceded(multispace1, identifier),
+    );
+
+    let table_parse = separated_pair(
+        create_index_with_name_and_table_name,
+        (multispace0, tag("("), multispace0),
+        context("index fields", separated_list0(ws(tag(",")), identifier)),
+    );
+
+    let end_parse = terminated(table_parse, (multispace0, tag(")"), multispace0));
+
+    end_parse
+        .map(|((index_name, table_name), fields)| IndexDeclaration {
+            index_name: index_name.to_string(),
+            table_name: table_name.to_string(),
+            fields: fields.iter().map(|x| x.to_string()).collect(),
+        })
+        .parse(input)
 }
 
 #[cfg(test)]
@@ -240,9 +291,25 @@ mod test {
     use nom_language::error::convert_error;
 
     use crate::parser::{
-        AstSQL, FieldDefinition, SQLExpr, TableLayout, identifier, parse_sql_create_table,
-        parse_sql_expr, parse_sql_select, unwrap_or_print_error,
+        AstSQL, FieldDefinition, IndexDeclaration, SQLExpr, TableDeclaration, identifier,
+        parse_sql_create_index, parse_sql_create_table, parse_sql_expr, parse_sql_select,
+        unwrap_or_print_error,
     };
+
+    #[test]
+    fn test_sql_parse_create_index_companies() {
+        let input = "CREATE INDEX idx_companies_country on companies (country)";
+        let result = parse_sql_create_index(input);
+
+        assert_eq!(
+            unwrap_or_print_error(input, result),
+            IndexDeclaration {
+                index_name: "idx_companies_country".to_string(),
+                table_name: "companies".to_string(),
+                fields: vec!["country".to_string()]
+            }
+        );
+    }
 
     #[test]
     fn test_sql_parsing() {
@@ -377,7 +444,7 @@ mod test {
 
         assert_eq!(
             unwrap_or_print_error(input, result),
-            TableLayout {
+            TableDeclaration {
                 table_name: "oranges".to_string(),
                 fields: vec![
                     FieldDefinition {
@@ -416,7 +483,7 @@ mod test {
 
         assert_eq!(
             unwrap_or_print_error(input, result),
-            TableLayout {
+            TableDeclaration {
                 table_name: "apples".to_string(),
                 fields: vec![
                     FieldDefinition {
@@ -452,7 +519,7 @@ mod test {
 
         assert_eq!(
             unwrap_or_print_error(input, result),
-            TableLayout {
+            TableDeclaration {
                 table_name: "apples".to_string(),
                 fields: vec![FieldDefinition {
                     name: "id".to_string(),
@@ -472,7 +539,7 @@ mod test {
 
         assert_eq!(
             unwrap_or_print_error(input, result),
-            TableLayout {
+            TableDeclaration {
                 table_name: "apples".to_string(),
                 fields: vec![]
             }
@@ -486,7 +553,7 @@ mod test {
 
         assert_eq!(
             unwrap_or_print_error(input, result),
-            TableLayout {
+            TableDeclaration {
                 table_name: "sqlite_sequence".to_string(),
                 fields: vec![
                     FieldDefinition {
@@ -515,7 +582,7 @@ mod test {
 
         assert_eq!(
             unwrap_or_print_error(input, result),
-            TableLayout {
+            TableDeclaration {
                 table_name: "superheroes".to_string(),
                 fields: vec![
                     FieldDefinition {
@@ -554,7 +621,7 @@ mod test {
 
         assert_eq!(
             unwrap_or_print_error(input, result),
-            TableLayout {
+            TableDeclaration {
                 table_name: "companies".to_string(),
                 fields: vec![
                     FieldDefinition {
