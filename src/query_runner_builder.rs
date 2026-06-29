@@ -63,6 +63,10 @@ impl<'db_file> QueryRunnerBuilder<'db_file> {
             BoundExpr::Rowid(_) => {
                 return Box::new(move |qr| Value::Int(qr.rowid()));
             }
+            BoundExpr::Asterisk => {
+                //TODO properly implement asterisk
+                return Box::new(move |_| Value::Int(1));
+            },
             _ => unimplemented!("{sql_expr:?}"),
         }
     }
