@@ -45,7 +45,7 @@ impl<'db_file> QueryRunnerBuilder<'db_file> {
 
                 let copied = id.0 as usize;
 
-                return Box::new(move |qr| {  println!("Loading id"); qr.get(copied) } );
+                return Box::new(move |qr| { qr.get(copied) } );
             }
             BoundExpr::BinOp(lhs, op, rhs) => {
                 let compiled_lhs = QueryRunnerBuilder::compile_bound_expr(lhs);
