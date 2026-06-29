@@ -9,25 +9,16 @@ mod seq_scan;
 use anyhow::{Result, bail};
 use nom::HexDisplay;
 use nom_language::error::convert_error;
-use std::cell;
-use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
 use std::ops::{Add, Index};
 use std::os::unix::fs::FileExt;
-use std::slice::IterMut;
-use std::vec::IntoIter;
 
 use crate::Value::Boolean;
-use crate::parser::{ASTSQLExpr, parse_sql_create_table};
-use crate::parser::{
-    AstSQL, IndexDeclaration, TableDeclaration, parse_sql_ddl, unwrap_or_print_error,
-};
-use crate::parser::{parse_sql_expr, parse_sql_select};
+use crate::parser::parse_sql_select;
+use crate::parser::{TableDeclaration, parse_sql_ddl, unwrap_or_print_error};
 
 use crate::query_planner::QueryPlanner;
 use crate::query_runner_builder::QueryRunnerBuilder;
-use crate::seq_scan::BasicCursor;
 
 #[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
 enum PageType {
@@ -84,9 +75,7 @@ impl Page {
         let mut cell_types = vec![];
         loop {
             //would read past the header
-            if current_record_column_type.0
-                >= (payload_begin.0 + header_size_in_bytes.0 as u16) as u16
-            {
+            if current_record_column_type.0 >= (payload_begin.0 + header_size_in_bytes.0 as u16) {
                 break;
             }
             let (cell_type, read) = self.read_varint(current_record_column_type);
@@ -109,7 +98,7 @@ impl Page {
             current_cell_content_offset =
                 PageOffset(current_cell_content_offset.0 + read_size as u16);
         }
-        return cell_values;
+        cell_values
     }
 
     fn parse_page(&self) -> ParsedPage {
@@ -121,7 +110,7 @@ impl Page {
             for i in 0..num_cells.0 {
                 let offset = (i * 2) as usize;
                 cell_ptrs.push(PageOffset(u16::from_be_bytes([
-                    start_of_cell_ptr_arr[0 + offset],
+                    start_of_cell_ptr_arr[offset],
                     start_of_cell_ptr_arr[1 + offset],
                 ])));
             }
@@ -243,19 +232,15 @@ impl Page {
         } else {
             unreachable!()
         }
-        ParsedPage {
-            db_header: self.db_header,
-            header: self.header,
-            cells: cell_data,
-        }
+        ParsedPage { cells: cell_data }
     }
 }
 
 #[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
-struct CellValuePointer {
-    cell_type: CellType,
-    positioned_at: PageOffset,
-    page_number: u32,
+pub struct CellValuePointer {
+    pub cell_type: CellType,
+    pub positioned_at: PageOffset,
+    pub page_number: u32,
 }
 
 impl CellValuePointer {
@@ -320,8 +305,6 @@ impl CellLayouts {
 
 #[derive(Debug, Clone)]
 struct ParsedPage {
-    header: PageHeader,
-    db_header: DbHeader,
     cells: CellLayouts,
 }
 
@@ -352,12 +335,6 @@ struct FragmentedFreeBytes(u8);
 #[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
 struct StartOfCellContentArea(u16);
 
-impl StartOfCellContentArea {
-    fn get_offset(&self) -> u32 {
-        return if self.0 == 0 { 65536u32 } else { self.0 as u32 };
-    }
-}
-
 #[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
 struct Pointer(u32);
 
@@ -379,7 +356,7 @@ impl PageHeader {
         let page_type = PageType::new(page[0]);
         PageHeader {
             page_number: page_num,
-            page_type: page_type,
+            page_type,
             first_freeblock: FirstFreeblockOffset(u16::from_be_bytes([page[1], page[2]])),
             number_of_cells: NumberOfCells(u16::from_be_bytes([page[3], page[4]])),
             cell_content_start: StartOfCellContentArea(u16::from_be_bytes([page[5], page[6]])),
@@ -455,7 +432,7 @@ impl Add<&u64> for &PageOffset {
 }
 
 #[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
-struct BytesRead(u16);
+pub struct BytesRead(pub u16);
 
 // varint is between 1 and 9 bytes in length.
 // The varint consists of either zero or more bytes which have the high-order bit set
@@ -465,7 +442,7 @@ struct BytesRead(u16);
 // Varints are big-endian: bits taken from the earlier byte of the varint are more significant
 // than bits taken from the later bytes.
 #[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
-struct Varint(i64);
+pub struct Varint(pub i64);
 
 impl Varint {
     pub fn parse(page_bytes: &[u8], offset: PageOffset) -> (Varint, BytesRead) {
@@ -498,7 +475,7 @@ impl Varint {
     }
 }
 #[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
-enum CellType {
+pub enum CellType {
     Null,
     Int(u8),
     Float64,
@@ -523,8 +500,8 @@ impl CellType {
             8 => CellType::BooleanFalse,
             9 => CellType::BooleanTrue,
             10 | 11 => CellType::Reserved,
-            n if n % 2 == 0 => CellType::Blob((n as u32 - 12) / 2 as u32),
-            n if n % 2 != 0 => CellType::String((n as u32 - 13) / 2 as u32),
+            n if n % 2 == 0 => CellType::Blob((n as u32 - 12) / 2_u32),
+            n if n % 2 != 0 => CellType::String((n as u32 - 13) / 2_u32),
             _ => unreachable!(),
         }
     }
@@ -793,7 +770,6 @@ struct TableSchema {
 
 #[derive(Debug, Clone)]
 struct IndexSchema {
-    name: String,
     table: String,
     fields: Vec<String>,
     rootpage: u32,
@@ -822,14 +798,14 @@ impl DatabaseSchemas {
         for cell in cells {
             let table_name_val = &cell.values[1];
 
-            let (CellValue::String(table_name), _) = table_name_val.read(&page) else {
+            let (CellValue::String(table_name), _) = table_name_val.read(page) else {
                 panic!("Unexpected read while trying to fetch tables")
             };
 
-            let (CellValue::Int(rootpage), _) = cell.values[3].read(&page) else {
+            let (CellValue::Int(rootpage), _) = cell.values[3].read(page) else {
                 panic!("Rootpage not found")
             };
-            let (CellValue::String(sql), _) = cell.values[4].read(&page) else {
+            let (CellValue::String(sql), _) = cell.values[4].read(page) else {
                 panic!("SQL not found")
             };
             let parsed_ddl = parse_sql_ddl(&sql);
@@ -857,7 +833,6 @@ impl DatabaseSchemas {
                 parser::DataDefinition::Index(index_declaration) => {
                     indices.push(IndexSchema {
                         fields: index_declaration.fields,
-                        name: index_declaration.index_name,
                         table: index_declaration.table_name,
                         rootpage: rootpage as u32,
                     });
@@ -869,7 +844,7 @@ impl DatabaseSchemas {
             let indices: Vec<_> = indices
                 .iter()
                 .filter(|f| f.table == table.name)
-                .map(|f| f.clone())
+                .cloned()
                 .collect();
             table.indices.extend(indices);
         }
@@ -880,7 +855,6 @@ impl DatabaseSchemas {
 
 struct QueryCursorPageNode {
     is_page_root: bool,
-    parent_page: u32,
     current_cell: usize, //next index on pages_to_visit that we need to visit,
     next_cell: usize,    //next index on pages_to_visit that we need to visit,
     page: Page,
@@ -894,115 +868,18 @@ pub enum QueryCursorStage {
     TopLevelLogic,
 }
 
-enum Selector {
-    Runnable(Run),
-    Aggregator(ASTSQLExpr, usize),
-}
-
 #[derive(Clone, Debug)]
 pub struct Row {
     pub selected_results: Vec<Value>,
     pub grouping_key: Vec<Value>,
 }
 
-struct RunnableMeta {
-    expr: ASTSQLExpr,
-    row_index: i64,
-}
-
-type Run = (RunnableMeta, Box<dyn Fn(&dyn RowReader) -> Value>);
 type RunBoundExpr = Box<dyn Fn(&dyn RowReader) -> Value>;
 
 pub trait RowReader {
     fn get(&self, field: usize) -> Value;
     fn num_fields(&self) -> u16;
     fn rowid(&self) -> i64;
-}
-
-struct QueryExprCompiler;
-impl QueryExprCompiler {
-    fn compile_expr(db_schema: &DatabaseSchemas, table_name: &str, sql_expr: &ASTSQLExpr) -> Run {
-        match sql_expr {
-            ASTSQLExpr::StringLiteral(l) => {
-                let cloned: std::rc::Rc<str> = std::rc::Rc::from(l.as_str());
-                return (
-                    RunnableMeta {
-                        expr: sql_expr.clone(),
-                        row_index: -1,
-                    },
-                    Box::new(move |_| Value::String(cloned.clone())),
-                );
-            }
-            ASTSQLExpr::IntegerLiteral(l) => {
-                let copied = *l;
-                return (
-                    RunnableMeta {
-                        expr: sql_expr.clone(),
-                        row_index: -1,
-                    },
-                    Box::new(move |_| Value::Int(copied)),
-                );
-            }
-            ASTSQLExpr::BooleanLiteral(l) => {
-                let copied = *l;
-                return (
-                    RunnableMeta {
-                        expr: sql_expr.clone(),
-                        row_index: -1,
-                    },
-                    Box::new(move |_| Value::Boolean(copied)),
-                );
-            }
-            ASTSQLExpr::Identifier(id) => {
-                let table = db_schema
-                    .tables
-                    .iter()
-                    .find(|t| t.name == table_name)
-                    .expect("table not found");
-                let index_of_field = table
-                    .layout
-                    .fields
-                    .iter()
-                    .position(|f| &f.name == id)
-                    .expect("field not found");
-
-                let field = &table.layout.fields[index_of_field];
-                if field.is_pk && field.field_type.eq_ignore_ascii_case("integer") {
-                    return (
-                        RunnableMeta {
-                            expr: sql_expr.clone(),
-                            row_index: -1,
-                        },
-                        Box::new(|qr| Value::Int(qr.rowid())),
-                    );
-                }
-                return (
-                    RunnableMeta {
-                        expr: sql_expr.clone(),
-                        row_index: index_of_field as i64,
-                    },
-                    Box::new(move |qr| qr.get(index_of_field)),
-                );
-            }
-            ASTSQLExpr::Equals(lhs, rhs) => {
-                let (_, compiled_lhs) = QueryExprCompiler::compile_expr(db_schema, table_name, lhs);
-                let (_, compiled_rhs) = QueryExprCompiler::compile_expr(db_schema, table_name, rhs);
-                return (
-                    RunnableMeta {
-                        expr: sql_expr.clone(),
-                        row_index: -1,
-                    },
-                    Box::new(move |r| {
-                        let lhs = compiled_lhs(r);
-                        let rhs = compiled_rhs(r);
-
-                        Value::Boolean(lhs == rhs)
-                    }),
-                );
-            }
-            _ => todo!(),
-        }
-    }
 }
 
 pub trait DbIterator {
@@ -1070,7 +947,7 @@ fn main() -> Result<()> {
             let parse_result = parse_sql_select(query);
             let parsed_sql = unwrap_or_print_error(query, parse_result);
 
-            let planner = QueryPlanner::new(schemas.clone(), db_header);
+            let planner = QueryPlanner::new(schemas.clone());
             let plan = planner.compile(parsed_sql);
             println!("Plan: \n{}", plan.explain());
         }
@@ -1078,9 +955,9 @@ fn main() -> Result<()> {
             let parse_result = parse_sql_select(query);
             let parsed_sql = unwrap_or_print_error(query, parse_result);
 
-            let planner = QueryPlanner::new(schemas.clone(), db_header);
+            let planner = QueryPlanner::new(schemas.clone());
             let plan = planner.compile(parsed_sql);
-            let query_runner_builder = QueryRunnerBuilder::new(&file, schemas, db_header);
+            let query_runner_builder = QueryRunnerBuilder::new(&file, db_header);
             let runner = query_runner_builder.build(&plan);
 
             let mut iterator = runner;
@@ -1100,9 +977,7 @@ fn main() -> Result<()> {
                 }
                 println!("{}", string_reps.join("|"))
             }
-            //}
         }
-        _ => bail!("Missing or invalid command passed: {}", command),
     }
 
     Ok(())

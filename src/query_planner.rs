@@ -1,10 +1,5 @@
-use std::{collections::HashSet, fs::File};
-
 use crate::{
-    DatabaseSchemas, DbHeader, DbIterator, PageHeader, QueryCursorPageNode, QueryCursorStage,
-    QueryExprCompiler, Row, Run, RunnableMeta, Selector, TableSchema,
-    Value::Boolean,
-    grouping::GroupingCursor,
+    DatabaseSchemas, TableSchema,
     parser::{
         ASTSQLExpr::{self, Equals},
         AstSQL,
@@ -12,34 +7,33 @@ use crate::{
     query_planner::BoundExpr::{
         BinOp, BooleanLiteral, FunctionCall, Identifier, IntegerLiteral, StringLiteral,
     },
-    seq_scan::BasicCursor,
 };
 
 #[derive(Clone, Copy, PartialEq, PartialOrd, Ord, Eq, Debug)]
 pub enum Operator {
     Equals,
-    Gt,
+    /*Gt,
     Gte,
     Lt,
     Lte,
     Plus,
     Minus,
     Multiply,
-    Divide,
+    Divide,*/
 }
 
 impl Operator {
     fn to_string(&self) -> String {
         match self {
-            Operator::Equals => format!("="),
-            Operator::Gt => format!(">"),
-            Operator::Gte => format!(">="),
-            Operator::Lt => format!("<"),
-            Operator::Lte => format!("<="),
-            Operator::Plus => format!("+"),
-            Operator::Minus => format!("-"),
-            Operator::Multiply => format!("*"),
-            Operator::Divide => format!("/"),
+            Operator::Equals => "=".to_string(),
+            /* Operator::Gt => ">".to_string(),
+            Operator::Gte => ">=".to_string(),
+            Operator::Lt => "<".to_string(),
+            Operator::Lte => "<=".to_string(),
+            Operator::Plus => "+".to_string(),
+            Operator::Minus => "-".to_string(),
+            Operator::Multiply => "*".to_string(),
+            Operator::Divide => "/".to_string(),*/
         }
     }
 }
@@ -88,7 +82,7 @@ impl BoundExpr {
                 let args_str = args.iter().map(|f: &BoundExpr| f.to_string(node_output));
                 format!("{}({})", f, args_str.collect::<Vec<_>>().join(", "))
             }
-            BoundExpr::Asterisk => format!("*"),
+            BoundExpr::Asterisk => "*".to_string(),
         }
     }
 }
@@ -166,7 +160,6 @@ pub enum PlanNode {
         table_schema: TableSchema,
         condition: BoundExpr,
         output: NodeOutput,
-        rootpage: u32,
         desired_rowid: Option<u64>,
     },
     IndexScan {
@@ -175,7 +168,6 @@ pub enum PlanNode {
         recheck_condition: BoundExpr,
         output: NodeOutput,
         index_rootpage: u32,
-        table_rootpage: u32,
     },
     GroupBy {
         base: Box<PlanNode>,
@@ -210,7 +202,6 @@ impl PlanNode {
                 table_schema,
                 condition,
                 output,
-                rootpage,
                 desired_rowid,
                 ..
             } => {
@@ -227,7 +218,7 @@ impl PlanNode {
             PlanNode::GroupBy {
                 base,
                 key,
-                aggregators,
+                aggregators: _,
                 output,
             } => {
                 let base_output = base.get_output();
@@ -246,7 +237,7 @@ impl PlanNode {
             PlanNode::Projection {
                 base,
                 projector,
-                output,
+                output: _,
             } => {
                 // let returns: Vec<_> = output.0.iter().map(|r| r.name.to_string()).collect();
                 let base_output = base.get_output();
@@ -265,8 +256,7 @@ impl PlanNode {
                 index_expr,
                 recheck_condition,
                 output,
-                table_rootpage,
-                index_rootpage,
+                index_rootpage: _,
             } => {
                 let returns: Vec<_> = output.0.iter().map(|r| r.name.to_string()).collect();
 
@@ -284,7 +274,6 @@ impl PlanNode {
 
 pub struct QueryPlanner {
     pub db_schema: DatabaseSchemas,
-    pub db_header: DbHeader,
 }
 
 fn compile_bound_expr(node_output: &NodeOutput, expr: &ASTSQLExpr) -> BoundExpr {
@@ -321,11 +310,8 @@ fn compile_bound_expr(node_output: &NodeOutput, expr: &ASTSQLExpr) -> BoundExpr 
 }
 
 impl QueryPlanner {
-    pub fn new(db_schema: DatabaseSchemas, db_header: DbHeader) -> Self {
-        Self {
-            db_schema,
-            db_header,
-        }
+    pub fn new(db_schema: DatabaseSchemas) -> Self {
+        Self { db_schema }
     }
 
     fn convert_table_to_node_output(table: &TableSchema) -> NodeOutput {
@@ -391,15 +377,13 @@ impl QueryPlanner {
                     let found_index = base_table
                         .indices
                         .iter()
-                        .find(|f| f.fields == &[id.as_str()]);
-                    if let Some(index) = found_index {
-                        Some((
+                        .find(|f| f.fields == [id.as_str()]);
+                    found_index.map(|index| {
+                        (
                             compile_bound_expr(&node_output, &ASTSQLExpr::StringLiteral(s.clone())),
                             index,
-                        ))
-                    } else {
-                        None
-                    }
+                        )
+                    })
                 }
                 _ => None,
             }
@@ -420,19 +404,17 @@ impl QueryPlanner {
         let mut base_node = if let Some((index_expr, index)) = index_expr {
             PlanNode::IndexScan {
                 table_schema: base_table.clone(),
-                index_expr: index_expr,
+                index_expr,
                 recheck_condition: condition,
                 output: node_output,
                 index_rootpage: index.rootpage,
-                table_rootpage: base_table.rootpage,
             }
         } else {
             PlanNode::SeqScan {
                 table_schema: base_table.clone(),
-                condition: condition,
+                condition,
                 desired_rowid,
                 output: node_output,
-                rootpage: base_table.rootpage,
             }
         };
 
@@ -460,7 +442,7 @@ impl QueryPlanner {
                         affinity: TypeAffinity::String,
                         reads_from_rowid: false,
                     });
-                    recompiled_projectors.push(compile_bound_expr(&new_output, f));
+                    recompiled_projectors.push(compile_bound_expr(new_output, f));
                 }
                 ASTSQLExpr::IntegerLiteral(_) => {
                     projection_output.push(NodeOutputColumn {
@@ -468,7 +450,7 @@ impl QueryPlanner {
                         affinity: TypeAffinity::Integer,
                         reads_from_rowid: false,
                     });
-                    recompiled_projectors.push(compile_bound_expr(&new_output, f));
+                    recompiled_projectors.push(compile_bound_expr(new_output, f));
                 }
                 ASTSQLExpr::BooleanLiteral(_) => {
                     projection_output.push(NodeOutputColumn {
@@ -476,16 +458,16 @@ impl QueryPlanner {
                         affinity: TypeAffinity::Boolean,
                         reads_from_rowid: false,
                     });
-                    recompiled_projectors.push(compile_bound_expr(&new_output, f));
+                    recompiled_projectors.push(compile_bound_expr(new_output, f));
                 }
                 ASTSQLExpr::Identifier(i) => {
                     let (_, found) = new_output.find(i).expect("field to exist");
                     projection_output.push(found.clone());
-                    recompiled_projectors.push(compile_bound_expr(&new_output, f));
+                    recompiled_projectors.push(compile_bound_expr(new_output, f));
                 }
                 Equals(lhs, rhs) => {
-                    let compiled_lhs = compile_bound_expr(&new_output, lhs);
-                    let compiled_rhs = compile_bound_expr(&new_output, rhs);
+                    let compiled_lhs = compile_bound_expr(new_output, lhs);
+                    let compiled_rhs = compile_bound_expr(new_output, rhs);
                     let bound = BoundExpr::BinOp(
                         compiled_lhs.into(),
                         Operator::Equals,
@@ -493,16 +475,16 @@ impl QueryPlanner {
                     );
 
                     projection_output.push(NodeOutputColumn {
-                        name: bound.to_string(&new_output),
+                        name: bound.to_string(new_output),
                         affinity: TypeAffinity::String,
                         reads_from_rowid: false,
                     });
                     recompiled_projectors.push(bound);
                 }
                 ASTSQLExpr::FunctionCall(_, _) => {
-                    let compiled = compile_bound_expr(&new_output, f);
+                    let compiled = compile_bound_expr(new_output, f);
                     projection_output.push(NodeOutputColumn {
-                        name: compiled.to_string(&new_output),
+                        name: compiled.to_string(new_output),
                         affinity: TypeAffinity::String,
                         reads_from_rowid: false,
                     });
@@ -591,7 +573,7 @@ fn unique_expressions(expr: &[BoundExpr], allow_aggregates: bool) -> Vec<BoundEx
                 if !allow_aggregates {
                     panic!("aggregates not allowed inside other aggregates")
                 }
-                let unique = unique_expressions(&args, false);
+                let unique = unique_expressions(args, false);
                 for u in unique {
                     if !result.contains(&u) {
                         result.push(u);
@@ -602,7 +584,7 @@ fn unique_expressions(expr: &[BoundExpr], allow_aggregates: bool) -> Vec<BoundEx
                 }
             }
             f @ BoundExpr::FunctionCall(_, astsqlexprs) => {
-                let unique = unique_expressions(&astsqlexprs, true);
+                let unique = unique_expressions(astsqlexprs, true);
                 for u in unique {
                     if !result.contains(&u) {
                         result.push(u);
@@ -613,7 +595,7 @@ fn unique_expressions(expr: &[BoundExpr], allow_aggregates: bool) -> Vec<BoundEx
                 }
             }
             _ => {
-                if !result.contains(&e) {
+                if !result.contains(e) {
                     result.push(e.clone());
                 }
             }

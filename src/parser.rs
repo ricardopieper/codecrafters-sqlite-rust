@@ -1,14 +1,9 @@
-use anyhow::{Result, bail};
-use nom::AsBytes;
-use nom::AsChar;
-use nom::HexDisplay;
 use nom::IResult;
 use nom::Parser;
 use nom::branch::alt;
 use nom::bytes::complete::tag;
 use nom::bytes::complete::tag_no_case;
 use nom::bytes::complete::take_while;
-use nom::bytes::complete::take_while1;
 use nom::character::complete::alpha1;
 use nom::character::complete::alphanumeric1;
 use nom::character::complete::digit1;
@@ -18,15 +13,11 @@ use nom::character::complete::space1;
 use nom::combinator::opt;
 use nom::combinator::recognize;
 use nom::combinator::value;
-use nom::error::Error;
 use nom::error::ParseError;
 use nom::error::context;
 use nom::multi::many0;
-use nom::multi::many0_count;
-use nom::multi::many1;
 use nom::multi::separated_list0;
 use nom::multi::separated_list1;
-use nom::sequence;
 use nom::sequence::delimited;
 use nom::sequence::preceded;
 use nom::sequence::separated_pair;
@@ -65,7 +56,7 @@ impl ASTSQLExpr {
                 let args_str = args.iter().map(|f: &ASTSQLExpr| f.to_string());
                 format!("{}({})", f, args_str.collect::<Vec<_>>().join(", "))
             }
-            Asterisk => format!("*"),
+            Asterisk => "*".to_string(),
         }
     }
 }
@@ -141,10 +132,7 @@ pub fn parse_sql_select(input: &str) -> IResult<&str, AstSQL, VerboseError<&str>
     .map(|(((fields, table), where_exp), groupby)| AstSQL::Select {
         fields: fields.into_iter().collect(),
         from: table.to_string(),
-        where_expr: match where_exp {
-            Some(((_, _), expr)) => Some(expr),
-            None => None,
-        },
+        where_expr: where_exp.map(|((_, _), expr)| expr),
         group_by: match groupby {
             Some(((_, _), expr)) => expr,
             None => vec![],
@@ -223,8 +211,8 @@ pub enum DataDefinition {
 
 pub fn parse_sql_ddl(input: &str) -> IResult<&str, DataDefinition, VerboseError<&str>> {
     alt((
-        parse_sql_create_table.map(|t| DataDefinition::Table(t)),
-        parse_sql_create_index.map(|i| DataDefinition::Index(i)),
+        parse_sql_create_table.map(DataDefinition::Table),
+        parse_sql_create_index.map(DataDefinition::Index),
     ))
     .parse(input)
 }
@@ -250,13 +238,10 @@ pub fn value_expr<'a>(input: &str) -> IResult<&str, ASTSQLExpr, VerboseError<&st
         alt((string_literal, identifier_or_bools, integer_literal)),
     );
 
-    return values.parse(input);
+    values.parse(input)
 }
 
-pub fn unwrap_or_print_error<'a, T>(
-    query: &str,
-    result: IResult<&'a str, T, VerboseError<&str>>,
-) -> T
+pub fn unwrap_or_print_error<T>(query: &str, result: IResult<&str, T, VerboseError<&str>>) -> T
 where
     T: std::fmt::Debug,
 {
@@ -297,7 +282,7 @@ pub fn parse_sql_expr(input: &str) -> IResult<&str, ASTSQLExpr, VerboseError<&st
 
     let mut alternatives = preceded(multispace0, alt((binop_eq, fcall, value_expr, asterisk)));
 
-    return alternatives.parse(input);
+    alternatives.parse(input)
 }
 
 pub fn ws<'a, O, E: ParseError<&'a str>, F>(inner: F) -> impl Parser<&'a str, Output = O, Error = E>
@@ -344,10 +329,9 @@ mod test {
     use nom_language::error::convert_error;
 
     use crate::parser::{
-        ASTSQLExpr::{self, *},
-        AstSQL::{self, Select},
-        FieldDefinition, IndexDeclaration, TableDeclaration, identifier, parse_sql_create_index,
-        parse_sql_create_table, parse_sql_expr, parse_sql_select, unwrap_or_print_error,
+        ASTSQLExpr::*, AstSQL::Select, FieldDefinition, IndexDeclaration, TableDeclaration,
+        identifier, parse_sql_create_index, parse_sql_create_table, parse_sql_expr,
+        parse_sql_select, unwrap_or_print_error,
     };
 
     #[test]

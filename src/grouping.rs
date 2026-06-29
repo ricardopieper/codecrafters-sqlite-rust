@@ -1,10 +1,6 @@
 use std::collections::HashMap;
 
-use crate::{
-    DbIterator, Row, RowReader, Run, RunBoundExpr, Selector, Value,
-    parser::ASTSQLExpr,
-    query_planner::{Aggregator, AggregatorType},
-};
+use crate::{DbIterator, RowReader, RunBoundExpr, Value, query_planner::AggregatorType};
 
 pub struct CompiledAggregator {
     pub agg_type: AggregatorType,
@@ -18,17 +14,18 @@ struct Aggregation {
 impl Aggregation {
     fn evolve(&mut self, row: &dyn RowReader, key: &[RunBoundExpr], agg: &CompiledAggregator) {
         let key_values = key.iter().map(|f| (f)(row)).collect::<Vec<_>>();
-        let agg_value = (&agg.expr[0])(row);
+        let agg_value = agg.expr[0](row);
         match agg.agg_type {
             AggregatorType::Count => {
                 if agg_value == Value::Null {
                     return;
                 }
                 match self.state.get_mut(&key_values) {
-                    Some(current_state) => match current_state {
-                        Value::Int(i) => *i = *i + 1i64,
-                        _ => {}
-                    },
+                    Some(current_state) => {
+                        if let Value::Int(i) = current_state {
+                            *i += 1i64
+                        }
+                    }
                     None => {
                         self.state.insert(key_values.clone(), Value::Int(1));
                     }
@@ -92,7 +89,7 @@ impl<'db_file> GroupingCursor<'db_file> {
             for (index_in_state, agg_state) in agg_states.iter_mut().enumerate() {
                 let agg = &mut self.aggregators[index_in_state];
 
-                agg_state.evolve(row, &self.key, &agg);
+                agg_state.evolve(row, &self.key, agg);
             }
         }
 
@@ -150,7 +147,7 @@ impl<'db_file> RowReader for GroupingCursor<'db_file> {
     }
 
     fn num_fields(&self) -> u16 {
-        if self.final_result.len() == 0 {
+        if self.final_result.is_empty() {
             return 0;
         }
         self.final_result[self.current_row].len() as u16
@@ -171,13 +168,13 @@ impl<'db_file> DbIterator for GroupingCursor<'db_file> {
             self.done = true;
             return None;
         }
-        return Some(self);
+        Some(self)
     }
 
     fn peek(&self) -> Option<&dyn RowReader> {
         if self.done {
             return None;
         }
-        return Some(self);
+        Some(self)
     }
 }

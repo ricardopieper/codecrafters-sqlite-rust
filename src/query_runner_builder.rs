@@ -1,72 +1,62 @@
 use std::fs::File;
 
 use crate::{
-    DatabaseSchemas, DbHeader, DbIterator, Page, QueryCursorPageNode, QueryCursorStage,
-    QueryExprCompiler, Run, RunBoundExpr, RunnableMeta, Selector,
-    Value::{self, Boolean},
+    DbHeader, DbIterator, Page, QueryCursorPageNode, QueryCursorStage, RunBoundExpr,
+    Value::{self},
     grouping::{CompiledAggregator, GroupingCursor},
     index_scan::IndexScanCursorNew,
-    parser::{ASTSQLExpr, AstSQL},
     projection::ProjectionCursor,
-    query_planner::{BoundExpr, NodeOutput, Operator, PlanNode, QueryPlanner},
+    query_planner::{BoundExpr, NodeOutput, Operator, PlanNode},
     seq_scan::{BasicCursor, SeqScanCursorNew},
 };
 
 pub struct QueryRunnerBuilder<'db_file> {
     pub file: &'db_file File,
-    pub db_schema: DatabaseSchemas,
     pub db_header: DbHeader,
 }
 
 impl<'db_file> QueryRunnerBuilder<'db_file> {
-    pub fn new(file: &'db_file File, db_schema: DatabaseSchemas, db_header: DbHeader) -> Self {
-        Self {
-            file,
-            db_schema,
-            db_header,
-        }
+    pub fn new(file: &'db_file File, db_header: DbHeader) -> Self {
+        Self { file, db_header }
     }
 
     fn compile_bound_expr(sql_expr: &BoundExpr) -> RunBoundExpr {
         match sql_expr {
             BoundExpr::StringLiteral(l) => {
                 let cloned: std::rc::Rc<str> = std::rc::Rc::from(l.as_str());
-                return Box::new(move |_| { Value::String(cloned.clone())});
+                Box::new(move |_| Value::String(cloned.clone()))
             }
             BoundExpr::IntegerLiteral(l) => {
                 let copied = *l;
-                return Box::new(move |_| Value::Int(copied));
+                Box::new(move |_| Value::Int(copied))
             }
             BoundExpr::BooleanLiteral(l) => {
                 let copied = *l;
-                return Box::new(move |_| Value::Boolean(copied));
+                Box::new(move |_| Value::Boolean(copied))
             }
             BoundExpr::Identifier(id) => {
-
                 let copied = id.0 as usize;
 
-                return Box::new(move |qr| { qr.get(copied) } );
+                Box::new(move |qr| qr.get(copied))
             }
             BoundExpr::BinOp(lhs, op, rhs) => {
                 let compiled_lhs = QueryRunnerBuilder::compile_bound_expr(lhs);
                 let compiled_rhs = QueryRunnerBuilder::compile_bound_expr(rhs);
                 let op_copy = *op;
-                return Box::new(move |r| {
+                Box::new(move |r| {
                     let lhs = compiled_lhs(r);
                     let rhs = compiled_rhs(r);
                     if op_copy != Operator::Equals {
                         unimplemented!()
                     }
                     Value::Boolean(lhs == rhs)
-                });
+                })
             }
-            BoundExpr::Rowid(_) => {
-                return Box::new(move |qr| Value::Int(qr.rowid()));
-            }
+            BoundExpr::Rowid(_) => Box::new(move |qr| Value::Int(qr.rowid())),
             BoundExpr::Asterisk => {
                 //TODO properly implement asterisk
-                return Box::new(move |_| Value::Int(1));
-            },
+                Box::new(move |_| Value::Int(1))
+            }
             _ => unimplemented!("{sql_expr:?}"),
         }
     }
@@ -78,19 +68,19 @@ impl<'db_file> QueryRunnerBuilder<'db_file> {
         match sql_expr {
             BoundExpr::StringLiteral(l) => {
                 let cloned: std::rc::Rc<str> = std::rc::Rc::from(l.as_str());
-                return Box::new(move |_| Value::String(cloned.clone()));
+                Box::new(move |_| Value::String(cloned.clone()))
             }
             BoundExpr::IntegerLiteral(l) => {
                 let copied = *l;
-                return Box::new(move |_| Value::Int(copied));
+                Box::new(move |_| Value::Int(copied))
             }
             BoundExpr::BooleanLiteral(l) => {
                 let copied = *l;
-                return Box::new(move |_| Value::Boolean(copied));
+                Box::new(move |_| Value::Boolean(copied))
             }
             BoundExpr::Identifier(id) => {
                 let copied = id.0 as usize;
-                return Box::new(move |qr| qr.get(copied));
+                Box::new(move |qr| qr.get(copied))
             }
             BoundExpr::BinOp(lhs, op, rhs) => {
                 let compiled_lhs =
@@ -98,18 +88,16 @@ impl<'db_file> QueryRunnerBuilder<'db_file> {
                 let compiled_rhs =
                     QueryRunnerBuilder::compile_bound_expr_for_projection(rhs, source);
                 let op_copy = *op;
-                return Box::new(move |r| {
+                Box::new(move |r| {
                     let lhs = compiled_lhs(r);
                     let rhs = compiled_rhs(r);
                     if op_copy != Operator::Equals {
                         unimplemented!()
                     }
                     Value::Boolean(lhs == rhs)
-                });
+                })
             }
-            BoundExpr::Rowid(_) => {
-                return Box::new(move |qr| Value::Int(qr.rowid()));
-            }
+            BoundExpr::Rowid(_) => Box::new(move |qr| Value::Int(qr.rowid())),
             sql_expr => {
                 let as_str = sql_expr.to_string(source);
 
@@ -118,7 +106,7 @@ impl<'db_file> QueryRunnerBuilder<'db_file> {
                 if let Some((index, _)) = source.find(&as_str) {
                     let copied = index.0 as usize;
 
-                    return Box::new(move |qr| qr.get(copied));
+                    Box::new(move |qr| qr.get(copied))
                 } else {
                     unimplemented!("{sql_expr:?}")
                 }
@@ -131,7 +119,6 @@ impl<'db_file> QueryRunnerBuilder<'db_file> {
             PlanNode::SeqScan {
                 table_schema,
                 condition,
-                rootpage,
                 desired_rowid,
                 ..
             } => {
@@ -139,31 +126,28 @@ impl<'db_file> QueryRunnerBuilder<'db_file> {
                 let page = table_schema.first_page(self.file, self.db_header);
                 let parsed = page.parse_page();
                 let basic_cursor = BasicCursor {
-                    rootpage: *rootpage,
                     page_stack: vec![QueryCursorPageNode {
-                        parent_page: 0,
                         next_cell: 0,
                         current_cell: 0,
-                        page: page,
-                        parsed: parsed,
+                        page,
+                        parsed,
                         is_page_root: true,
                     }],
                     stage: QueryCursorStage::TopLevelLogic,
                     file: self.file,
                     db_header: self.db_header,
                 };
-                return Box::new(SeqScanCursorNew::new(
+                Box::new(SeqScanCursorNew::new(
                     condition_compiled,
                     basic_cursor,
                     *desired_rowid,
-                ));
+                ))
             }
             PlanNode::IndexScan {
                 table_schema,
                 index_expr,
                 recheck_condition,
                 index_rootpage,
-                table_rootpage,
                 ..
             } => {
                 let condition_compiled = QueryRunnerBuilder::compile_bound_expr(recheck_condition);
@@ -172,9 +156,7 @@ impl<'db_file> QueryRunnerBuilder<'db_file> {
                 let table_parsed = table_page.parse_page();
 
                 let table_basic_cursor = BasicCursor {
-                    rootpage: *table_rootpage,
                     page_stack: vec![QueryCursorPageNode {
-                        parent_page: 0,
                         next_cell: 0,
                         current_cell: 0,
                         page: table_page,
@@ -189,9 +171,7 @@ impl<'db_file> QueryRunnerBuilder<'db_file> {
                 let index_parsed = index_page.parse_page();
 
                 let index_basic_cursor = BasicCursor {
-                    rootpage: *index_rootpage,
                     page_stack: vec![QueryCursorPageNode {
-                        parent_page: 0,
                         next_cell: 0,
                         current_cell: 0,
                         page: index_page,
@@ -203,12 +183,11 @@ impl<'db_file> QueryRunnerBuilder<'db_file> {
                     db_header: self.db_header,
                 };
 
-                return Box::new(IndexScanCursorNew::new(
-                    Box::new(|_| Value::Boolean(true)),
+                Box::new(IndexScanCursorNew::new(
                     index_compiled,
                     index_basic_cursor,
                     SeqScanCursorNew::new(condition_compiled, table_basic_cursor, None),
-                ));
+                ))
             }
             PlanNode::GroupBy {
                 base,
@@ -234,7 +213,7 @@ impl<'db_file> QueryRunnerBuilder<'db_file> {
                     })
                     .collect();
 
-                return Box::new(GroupingCursor::new(key, aggs, compiled_base));
+                Box::new(GroupingCursor::new(key, aggs, compiled_base))
             }
             PlanNode::Projection {
                 base, projector, ..
@@ -246,7 +225,7 @@ impl<'db_file> QueryRunnerBuilder<'db_file> {
                     .map(|k| QueryRunnerBuilder::compile_bound_expr_for_projection(k, base_output))
                     .collect();
 
-                return Box::new(ProjectionCursor::new(select, compiled_base));
+                Box::new(ProjectionCursor::new(select, compiled_base))
             }
         }
     }

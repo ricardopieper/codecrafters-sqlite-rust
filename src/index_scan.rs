@@ -1,14 +1,10 @@
-use std::{fs::File, os::unix::fs::FileExt};
-
 use crate::{
-    CellLayouts, CellValue, CellValuePointer, DatabaseSchemas, DbHeader, DbIterator,
-    IndexBTreeLeafCell, Page, PageHeader, QueryCursorPageNode, QueryCursorStage, Row, RowReader,
-    Run, RunBoundExpr, Selector, TableBTreeLeafCell, Value,
+    CellLayouts, CellValue, CellValuePointer, DbIterator, IndexBTreeLeafCell, Page,
+    QueryCursorPageNode, QueryCursorStage, RowReader, RunBoundExpr, Value,
     seq_scan::{BasicCursor, SeqScanCursorNew},
 };
 
 pub struct IndexScanCursorNew<'db_file> {
-    where_expr: RunBoundExpr,
     index_expr: RunBoundExpr,
     cursor: BasicCursor<'db_file>,
     done: bool,
@@ -18,13 +14,11 @@ pub struct IndexScanCursorNew<'db_file> {
 
 impl<'db_file> IndexScanCursorNew<'db_file> {
     pub fn new(
-        where_expr: RunBoundExpr,
         index_expr: RunBoundExpr,
         basic_cursor: BasicCursor<'db_file>,
         tuple_fetcher: SeqScanCursorNew<'db_file>,
     ) -> Self {
         Self {
-            where_expr: where_expr,
             cursor: basic_cursor,
             done: false,
             search_done: false,
@@ -40,10 +34,6 @@ impl<'db_file> IndexScanCursorNew<'db_file> {
         cellval_to_value(col)
     }
 
-    fn internal_num_fields(&self) -> u16 {
-        self.get_current_cell().values.len() as u16
-    }
-
     fn finished_iterating_on_this_page(&self) -> bool {
         let total_page_cells = self.get_current_page().parsed.cells.size();
         self.get_current_page().current_cell > total_page_cells - 1
@@ -54,21 +44,21 @@ impl<'db_file> IndexScanCursorNew<'db_file> {
         let CellLayouts::IndexBTreeLeaf(cells) = &node.parsed.cells else {
             panic!("cannot get row for interior btree table cell")
         };
-        &cells[node.current_cell as usize]
+        &cells[node.current_cell]
     }
 
     pub fn get_current_page(&self) -> &QueryCursorPageNode {
         let Some(node) = self.cursor.page_stack.last() else {
             panic!("No query running to get data");
         };
-        return node;
+        node
     }
 
     pub fn get_current_page_mut(&mut self) -> &mut QueryCursorPageNode {
         let Some(node) = self.cursor.page_stack.last_mut() else {
             panic!("No query running to get data");
         };
-        return node;
+        node
     }
 
     pub fn get_cell(&self, index: usize) -> CellValuePointer {
@@ -178,7 +168,7 @@ impl<'db_file> DbIterator for IndexScanCursorNew<'db_file> {
                     //println!("Submitting fetch for {x} during leaf iteration");
                     self.tuple_fetcher.desired_rowid = Some(x as u64);
                     let result = self.tuple_fetcher.next();
-                    if let Some(_) = result {
+                    if result.is_some() {
                         //                        println!("Found result, continuing.")
                     } else {
                         panic!("Row {x} not found");
@@ -196,11 +186,10 @@ impl<'db_file> DbIterator for IndexScanCursorNew<'db_file> {
             //partial borrow. self.get_current_page() borrows the entire self
             let page = self.cursor.page_stack.last().unwrap();
             //let node = self.get_current_page();
-            let page_num = page.parsed.header.page_number;
 
             //if it's an interior table btree node, check if we already processed every node
             if let CellLayouts::IndexBTreeInterior(cells) = &page.parsed.cells {
-                let mut current_cell_index = page.next_cell as usize;
+                let mut current_cell_index = page.next_cell;
                 let target_index_key = (self.index_expr)(self);
                 let mut visit_first = None;
                 for cell_idx in page.next_cell..cells.len() {
@@ -242,7 +231,6 @@ impl<'db_file> DbIterator for IndexScanCursorNew<'db_file> {
                 self.get_current_page_mut().next_cell = current_cell_index;
                 self.get_current_page_mut().current_cell = current_cell_index;
                 self.cursor.page_stack.push(QueryCursorPageNode {
-                    parent_page: page_num,
                     next_cell: 0,
                     current_cell: 0,
                     page,
@@ -258,7 +246,7 @@ impl<'db_file> DbIterator for IndexScanCursorNew<'db_file> {
 
                     self.tuple_fetcher.desired_rowid = Some(x as u64);
                     let result = self.tuple_fetcher.next();
-                    if let Some(_) = result {
+                    if result.is_some() {
                         //                        println!("Found result, continuing.")
                     } else {
                         panic!("Row {x} not found");
@@ -276,12 +264,12 @@ impl<'db_file> DbIterator for IndexScanCursorNew<'db_file> {
             }
         }
         self.done = true;
-        return None;
+        None
     }
     fn peek(&self) -> Option<&dyn RowReader> {
         if self.done {
             return None;
         }
-        return Some(self);
+        Some(self)
     }
 }

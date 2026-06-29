@@ -1,13 +1,11 @@
-use std::{fs::File, os::unix::fs::FileExt};
+use std::fs::File;
 
 use crate::{
-    CellLayouts, CellValue, CellValuePointer, DatabaseSchemas, DbHeader, DbIterator, Page,
-    PageHeader, QueryCursorPageNode, QueryCursorStage, Row, RowReader, Run, RunBoundExpr, Selector,
-    TableBTreeLeafCell, Value,
+    CellLayouts, CellValue, CellValuePointer, DbHeader, DbIterator, Page, QueryCursorPageNode,
+    QueryCursorStage, RowReader, RunBoundExpr, TableBTreeLeafCell, Value,
 };
 
 pub struct BasicCursor<'db_file> {
-    pub rootpage: u32,
     pub page_stack: Vec<QueryCursorPageNode>,
     pub stage: QueryCursorStage,
     pub file: &'db_file File,
@@ -29,7 +27,7 @@ impl<'db_file> SeqScanCursorNew<'db_file> {
         desired_rowid: Option<u64>,
     ) -> SeqScanCursorNew<'db_file> {
         SeqScanCursorNew {
-            where_expr: where_expr,
+            where_expr,
             cursor: basic_cursor,
             done: false,
             desired_rowid,
@@ -59,21 +57,21 @@ impl<'db_file> SeqScanCursorNew<'db_file> {
         let CellLayouts::TableBTreeLeaf(cells) = &node.parsed.cells else {
             panic!("cannot get row for interior btree table cell")
         };
-        &cells[node.current_cell as usize]
+        &cells[node.current_cell]
     }
 
     pub fn get_current_page(&self) -> &QueryCursorPageNode {
         let Some(node) = self.cursor.page_stack.last() else {
             panic!("No query running to get data");
         };
-        return node;
+        node
     }
 
     pub fn get_current_page_mut(&mut self) -> &mut QueryCursorPageNode {
         let Some(node) = self.cursor.page_stack.last_mut() else {
             panic!("No query running to get data");
         };
-        return node;
+        node
     }
 
     pub fn get_cell(&self, index: usize) -> CellValuePointer {
@@ -149,7 +147,7 @@ impl<'db_file> DbIterator for SeqScanCursorNew<'db_file> {
 
                 if let Some(desired_rowid) = self.desired_rowid {
                     while !self.finished_iterating_on_this_page()
-                      && self.rowid() != desired_rowid as i64
+                        && self.rowid() != desired_rowid as i64
                     {
                         let page = self.get_current_page_mut();
                         page.current_cell += 1;
@@ -167,7 +165,7 @@ impl<'db_file> DbIterator for SeqScanCursorNew<'db_file> {
                     }
                 } else {
                     while !self.finished_iterating_on_this_page()
-                      && let Value::Boolean(false) = (self.where_expr)(self)
+                        && let Value::Boolean(false) = (self.where_expr)(self)
                     {
                         let page = self.get_current_page_mut();
                         page.current_cell += 1;
@@ -185,18 +183,15 @@ impl<'db_file> DbIterator for SeqScanCursorNew<'db_file> {
                         continue;
                     }
                 }
-
-
             }
 
             //partial borrow. self.get_current_page() borrows the entire self
             let page = self.cursor.page_stack.last().unwrap();
             //let node = self.get_current_page();
-            let page_num = page.parsed.header.page_number;
 
             //if it's an interior table btree node, check if we already processed every node
             if let CellLayouts::TableBTreeInterior(cells) = &page.parsed.cells {
-                let mut current_cell_index = page.next_cell as usize;
+                let mut current_cell_index = page.next_cell;
 
                 if let Some(target_rowid) = self.desired_rowid {
                     for cell_idx in page.next_cell..cells.len() {
@@ -218,7 +213,6 @@ impl<'db_file> DbIterator for SeqScanCursorNew<'db_file> {
                 //re-stack the node, it hasn't been consumed yet
                 //self.page_stack.push(node);
                 self.cursor.page_stack.push(QueryCursorPageNode {
-                    parent_page: page_num,
                     next_cell: 0,
                     current_cell: 0,
                     page,
@@ -236,12 +230,12 @@ impl<'db_file> DbIterator for SeqScanCursorNew<'db_file> {
             }
         }
         self.done = true;
-        return None;
+        None
     }
     fn peek(&self) -> Option<&dyn RowReader> {
         if self.done {
             return None;
         }
-        return Some(self);
+        Some(self)
     }
 }
