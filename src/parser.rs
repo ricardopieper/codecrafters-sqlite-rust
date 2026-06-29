@@ -34,21 +34,49 @@ use nom::sequence::terminated;
 use nom_language::error::VerboseError;
 use nom_language::error::convert_error;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SQLExpr {
+use crate::parser::ASTSQLExpr::Asterisk;
+use crate::parser::ASTSQLExpr::BooleanLiteral;
+use crate::parser::ASTSQLExpr::Equals;
+use crate::parser::ASTSQLExpr::FunctionCall;
+use crate::parser::ASTSQLExpr::Identifier;
+use crate::parser::ASTSQLExpr::IntegerLiteral;
+use crate::parser::ASTSQLExpr::StringLiteral;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ASTSQLExpr {
     StringLiteral(String),
     IntegerLiteral(i64),
     BooleanLiteral(bool),
     Identifier(String),
-    Equals(Box<SQLExpr>, Box<SQLExpr>),
+    Equals(Box<ASTSQLExpr>, Box<ASTSQLExpr>),
+    FunctionCall(String, Vec<ASTSQLExpr>),
+    Asterisk,
+}
+
+impl ASTSQLExpr {
+    pub fn to_string(&self) -> String {
+        match self {
+            StringLiteral(s) => format!("'{}'", s),
+            IntegerLiteral(i) => i.to_string(),
+            BooleanLiteral(b) => b.to_string(),
+            Identifier(i) => i.to_string(),
+            Equals(lhs, rhs) => format!("{} = {}", lhs.to_string(), rhs.to_string()),
+            FunctionCall(f, args) => {
+                let args_str = args.iter().map(|f: &ASTSQLExpr| f.to_string());
+                format!("{}({})", f, args_str.collect::<Vec<_>>().join(", "))
+            }
+            Asterisk => format!("*"),
+        }
+    }
 }
 
 #[derive(Eq, PartialEq, Debug, Clone)]
 pub enum AstSQL {
     Select {
-        fields: Vec<String>,
+        fields: Vec<ASTSQLExpr>,
         from: String,
-        where_expr: Option<SQLExpr>,
+        where_expr: Option<ASTSQLExpr>,
+        group_by: Vec<ASTSQLExpr>,
     },
 }
 
@@ -93,9 +121,9 @@ fn identifier(input: &str) -> IResult<&str, &str, VerboseError<&str>> {
 }
 
 pub fn parse_sql_select(input: &str) -> IResult<&str, AstSQL, VerboseError<&str>> {
-    let field = preceded(multispace0, alt((tag_no_case("count(*)"), identifier)));
+    //let field = preceded(multispace0, alt((tag_no_case("count(*)"), identifier)));
 
-    let fields_parser = separated_list1(tag(","), field);
+    let fields_parser = separated_list1(tag(","), parse_sql_expr);
 
     preceded(
         (multispace0, tag_no_case("select")),
@@ -106,12 +134,20 @@ pub fn parse_sql_select(input: &str) -> IResult<&str, AstSQL, VerboseError<&str>
         ),
     )
     .and(opt(((multispace1, tag_no_case("where")), parse_sql_expr)))
-    .map(|((fields, table), opt)| AstSQL::Select {
-        fields: fields.into_iter().map(|x: &str| x.to_string()).collect(),
+    .and(opt((
+        (multispace1, tag_no_case("group by")),
+        separated_list1(tag(","), parse_sql_expr),
+    )))
+    .map(|(((fields, table), where_exp), groupby)| AstSQL::Select {
+        fields: fields.into_iter().collect(),
         from: table.to_string(),
-        where_expr: match opt {
+        where_expr: match where_exp {
             Some(((_, _), expr)) => Some(expr),
             None => None,
+        },
+        group_by: match groupby {
+            Some(((_, _), expr)) => expr,
+            None => vec![],
         },
     })
     .parse(input)
@@ -193,21 +229,20 @@ pub fn parse_sql_ddl(input: &str) -> IResult<&str, DataDefinition, VerboseError<
     .parse(input)
 }
 
-pub fn value_expr<'a>(input: &str) -> IResult<&str, SQLExpr, VerboseError<&str>> {
-    let integer_literal =
-        digit1.map(|digits: &str| SQLExpr::IntegerLiteral(digits.parse::<i64>().unwrap()));
+pub fn value_expr<'a>(input: &str) -> IResult<&str, ASTSQLExpr, VerboseError<&str>> {
+    let integer_literal = digit1.map(|digits: &str| IntegerLiteral(digits.parse::<i64>().unwrap()));
 
     let string_literal = delimited(tag("'"), take_while(|c| c != '\''), tag("'"))
-        .map(|p: &str| SQLExpr::StringLiteral(p.to_string()));
+        .map(|p: &str| StringLiteral(p.to_string()));
 
     let identifier_or_bools = recognize((
         alt((alpha1, tag("_"))),
         many0(alt((alphanumeric1, tag("_")))),
     ))
     .map(|p: &str| match p.to_lowercase().as_str() {
-        "true" => SQLExpr::BooleanLiteral(true),
-        "false" => SQLExpr::BooleanLiteral(false),
-        _ => SQLExpr::Identifier(p.to_string()),
+        "true" => BooleanLiteral(true),
+        "false" => BooleanLiteral(false),
+        _ => Identifier(p.to_string()),
     });
 
     let mut values = preceded(
@@ -221,10 +256,17 @@ pub fn value_expr<'a>(input: &str) -> IResult<&str, SQLExpr, VerboseError<&str>>
 pub fn unwrap_or_print_error<'a, T>(
     query: &str,
     result: IResult<&'a str, T, VerboseError<&str>>,
-) -> T {
+) -> T
+where
+    T: std::fmt::Debug,
+{
     match result {
         Ok((leftover_input, output)) => {
-            assert_eq!(leftover_input, "");
+            if leftover_input.trim() != "" {
+                panic!(
+                    "Leftover from parsing \"{query}\": \"{leftover_input}\". Parsed: {output:?}"
+                )
+            }
             output
         }
         Err(e) => match e {
@@ -238,11 +280,22 @@ pub fn unwrap_or_print_error<'a, T>(
     }
 }
 
-pub fn parse_sql_expr(input: &str) -> IResult<&str, SQLExpr, VerboseError<&str>> {
+pub fn parse_sql_expr(input: &str) -> IResult<&str, ASTSQLExpr, VerboseError<&str>> {
     let binop_eq = separated_pair(value_expr, preceded(multispace0, tag("=")), parse_sql_expr)
-        .map(|(lhs, rhs): (SQLExpr, SQLExpr)| SQLExpr::Equals(Box::new(lhs), Box::new(rhs)));
+        .map(|(lhs, rhs): (ASTSQLExpr, ASTSQLExpr)| Equals(Box::new(lhs), Box::new(rhs)));
 
-    let mut alternatives = preceded(multispace0, alt((binop_eq, value_expr)));
+    let fcall = terminated(
+        preceded(multispace0, identifier).and(preceded(
+            ws(tag("(")),
+            separated_list0(ws(tag(",")), parse_sql_expr),
+        )),
+        preceded(multispace0, tag(")")),
+    )
+    .map(|(fname, args)| FunctionCall(fname.to_string(), args));
+
+    let asterisk = value(Asterisk, ws(tag("*")));
+
+    let mut alternatives = preceded(multispace0, alt((binop_eq, fcall, value_expr, asterisk)));
 
     return alternatives.parse(input);
 }
@@ -291,10 +344,58 @@ mod test {
     use nom_language::error::convert_error;
 
     use crate::parser::{
-        AstSQL, FieldDefinition, IndexDeclaration, SQLExpr, TableDeclaration, identifier,
-        parse_sql_create_index, parse_sql_create_table, parse_sql_expr, parse_sql_select,
-        unwrap_or_print_error,
+        ASTSQLExpr::{self, *},
+        AstSQL::{self, Select},
+        FieldDefinition, IndexDeclaration, TableDeclaration, identifier, parse_sql_create_index,
+        parse_sql_create_table, parse_sql_expr, parse_sql_select, unwrap_or_print_error,
     };
+
+    #[test]
+    fn parse_binop_call() {
+        let text = "sum(1 = 1)";
+        let result = parse_sql_expr(text);
+
+        assert_eq!(
+            unwrap_or_print_error(text, result),
+            FunctionCall(
+                "sum".to_string(),
+                vec![Equals(IntegerLiteral(1).into(), IntegerLiteral(1).into())]
+            )
+        )
+    }
+
+    #[test]
+    fn parse_call() {
+        let text = "count()";
+        let result = parse_sql_expr(text);
+
+        assert_eq!(
+            unwrap_or_print_error(text, result),
+            FunctionCall("count".to_string(), vec![])
+        )
+    }
+
+    #[test]
+    fn parse_call_with_arg() {
+        let text = "count(1)";
+        let result = parse_sql_expr(text);
+
+        assert_eq!(
+            unwrap_or_print_error(text, result),
+            FunctionCall("count".to_string(), vec![IntegerLiteral(1)])
+        )
+    }
+
+    #[test]
+    fn parse_call_with_asterisk() {
+        let text = "count(*)";
+        let result = parse_sql_expr(text);
+
+        assert_eq!(
+            unwrap_or_print_error(text, result),
+            FunctionCall("count".to_string(), vec![Asterisk])
+        )
+    }
 
     #[test]
     fn test_sql_parse_create_index_companies() {
@@ -312,15 +413,49 @@ mod test {
     }
 
     #[test]
+    fn test_sql_expr_parsing() {
+        let (leftover_input, output) = parse_sql_select("select count(1) from table").unwrap();
+        assert_eq!(leftover_input, "");
+        assert_eq!(
+            output,
+            Select {
+                fields: vec![FunctionCall("count".to_string(), vec![IntegerLiteral(1)])],
+                from: "table".to_string(),
+                where_expr: None,
+                group_by: vec![]
+            }
+        )
+    }
+
+    #[test]
+    fn test_sql_expr_binop_fcall_parsing() {
+        let (leftover_input, output) = parse_sql_select("select count(1 = 1) from table").unwrap();
+        assert_eq!(leftover_input, "");
+        assert_eq!(
+            output,
+            Select {
+                fields: vec![FunctionCall(
+                    "count".to_string(),
+                    vec![Equals(IntegerLiteral(1).into(), IntegerLiteral(1).into())]
+                )],
+                from: "table".to_string(),
+                where_expr: None,
+                group_by: vec![]
+            }
+        )
+    }
+
+    #[test]
     fn test_sql_parsing() {
         let (leftover_input, output) = parse_sql_select("select field from table").unwrap();
         assert_eq!(leftover_input, "");
         assert_eq!(
             output,
-            AstSQL::Select {
-                fields: vec!["field".to_string()],
+            Select {
+                fields: vec![Identifier("field".to_string())],
                 from: "table".to_string(),
-                where_expr: None
+                where_expr: None,
+                group_by: vec![]
             }
         )
     }
@@ -332,10 +467,11 @@ mod test {
         assert_eq!(leftover_input, "");
         assert_eq!(
             output,
-            AstSQL::Select {
-                fields: vec!["eye_color".to_string()],
-                from: "table".to_string(),
-                where_expr: None
+            Select {
+                fields: vec![Identifier("eye_color".to_string())],
+                from: "superheroes".to_string(),
+                where_expr: None,
+                group_by: vec![]
             }
         )
     }
@@ -347,10 +483,14 @@ mod test {
         assert_eq!(leftover_input, "");
         assert_eq!(
             output,
-            AstSQL::Select {
-                fields: vec!["field1".to_string(), "field2".to_string()],
+            Select {
+                fields: vec![
+                    Identifier("field1".to_string()),
+                    Identifier("field2".to_string())
+                ],
                 from: "table".to_string(),
-                where_expr: None
+                where_expr: None,
+                group_by: vec![]
             }
         )
     }
@@ -362,13 +502,60 @@ mod test {
         assert_eq!(leftover_input, "");
         assert_eq!(
             output,
-            AstSQL::Select {
-                fields: vec!["field1".to_string(), "field2".to_string()],
+            Select {
+                fields: vec![
+                    Identifier("field1".to_string()),
+                    Identifier("field2".to_string())
+                ],
                 from: "table".to_string(),
-                where_expr: Some(SQLExpr::Equals(
-                    SQLExpr::Identifier("field1".into()).into(),
-                    SQLExpr::StringLiteral("test".into()).into()
-                ))
+                where_expr: Some(Equals(
+                    Identifier("field1".into()).into(),
+                    StringLiteral("test".into()).into()
+                )),
+                group_by: vec![]
+            }
+        )
+    }
+
+    #[test]
+    fn test_sql_parsing_many_fields_with_where_and_group() {
+        let (leftover_input, output) = parse_sql_select(
+            "select field1, field2 from table where field1 = 'test' group by field2",
+        )
+        .unwrap();
+        assert_eq!(leftover_input, "");
+        assert_eq!(
+            output,
+            Select {
+                fields: vec![
+                    Identifier("field1".to_string()),
+                    Identifier("field2".to_string())
+                ],
+                from: "table".to_string(),
+                where_expr: Some(Equals(
+                    Identifier("field1".into()).into(),
+                    StringLiteral("test".into()).into()
+                )),
+                group_by: vec![Identifier("field2".into())]
+            }
+        )
+    }
+
+    #[test]
+    fn test_sql_parsing_many_fields_without_where_and_with_group() {
+        let (leftover_input, output) =
+            parse_sql_select("select field1, field2 from table group by field2").unwrap();
+        assert_eq!(leftover_input, "");
+        assert_eq!(
+            output,
+            Select {
+                fields: vec![
+                    Identifier("field1".to_string()),
+                    Identifier("field2".to_string())
+                ],
+                from: "table".to_string(),
+                where_expr: None,
+                group_by: vec![Identifier("field2".into())]
             }
         )
     }
@@ -380,9 +567,9 @@ mod test {
 
         assert_eq!(
             unwrap_or_print_error(text, result),
-            SQLExpr::Equals(
-                SQLExpr::Identifier("field".to_string()).into(),
-                SQLExpr::StringLiteral("test".to_string()).into()
+            Equals(
+                Identifier("field".to_string()).into(),
+                StringLiteral("test".to_string()).into()
             )
         )
     }
@@ -398,9 +585,9 @@ mod test {
                 //assert_eq!(output, "=")
                 assert_eq!(
                     output,
-                    SQLExpr::Equals(
-                        SQLExpr::Identifier("field".to_string()).into(),
-                        SQLExpr::StringLiteral("test".to_string()).into()
+                    Equals(
+                        Identifier("field".to_string()).into(),
+                        StringLiteral("test".to_string()).into()
                     )
                 )
             }
@@ -422,11 +609,11 @@ mod test {
 
         assert_eq!(
             unwrap_or_print_error(text, result),
-            SQLExpr::Equals(
-                SQLExpr::Identifier("field".to_string()).into(),
-                SQLExpr::Equals(
-                    SQLExpr::StringLiteral("test".to_string()).into(),
-                    SQLExpr::StringLiteral("test2".to_string()).into()
+            Equals(
+                Identifier("field".to_string()).into(),
+                Equals(
+                    StringLiteral("test".to_string()).into(),
+                    StringLiteral("test2".to_string()).into()
                 )
                 .into()
             )

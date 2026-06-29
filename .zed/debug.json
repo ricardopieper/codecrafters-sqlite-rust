@@ -10,7 +10,10 @@
     "program": "$ZED_WORKTREE_ROOT/target/debug/codecrafters-sqlite",
     // sourceLanguages is required for CodeLLDB (not GDB) when using Rust
     "sourceLanguages": ["rust"],
-    "args": ["companies.db", "select id, name from companies"],
+    "args": [
+      "companies.db",
+      "SELECT domain, industry, country FROM companies where country = 'tonga'",
+    ],
     "cwd": "$ZED_WORKTREE_ROOT",
   },
 ]
