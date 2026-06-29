@@ -160,6 +160,8 @@ impl<'db_file> DbIterator for SeqScanCursorNew<'db_file> {
                         self.found_desired_row = true;
                         return Some(self);
                     } else {
+                        let page = self.get_current_page_mut();
+                        page.next_cell = page.parsed.cells.size();
                         //end of leaf, reevaluate end condition
                         continue;
                     }
@@ -177,6 +179,9 @@ impl<'db_file> DbIterator for SeqScanCursorNew<'db_file> {
                         return Some(self);
                     } else {
                         //end of leaf, reevaluate end condition
+                        let page = self.get_current_page_mut();
+                        //maybe navigated the whole page and could not find anything, force skip
+                        page.next_cell = page.parsed.cells.size();
                         continue;
                     }
                 }
